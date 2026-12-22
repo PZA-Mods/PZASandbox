@@ -1,0 +1,48 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- PZA Sandbox. Author: PZA. Licence: GPLv3 or later. -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>PZASandbox</AssemblyName>
+    <RootNamespace>PZA.Sandbox</RootNamespace>
+    <Version>0.4.1</Version>
+    <ApplicationIcon>icon.ico</ApplicationIcon>
+    <Authors>PZA</Authors>
+    <Copyright>PZA, GPLv3 or later</Copyright>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <NoWarn>$(NoWarn);WFO5001;WFO1000;CS1591;CS1587</NoWarn>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <!-- The Active Ragdoll checkout whose physics runs here. Its Core is compiled in as it stands, so a rebuild picks up edits. -->
+    <RagdollDir Condition="'$(RagdollDir)' == ''">$(MSBuildThisFileDirectory)..\..\PZAMeitouActiveRagdoll-smp</RagdollDir>
+    <MotionDir Condition="'$(MotionDir)' == ''">$(MSBuildThisFileDirectory)..\..\PZAMeitouMotion</MotionDir>
+    <!-- LEAF for Meitou, to build against. The one that runs is whichever is installed when the sandbox starts. -->
+    <LeafDir Condition="'$(LeafDir)' == ''">$(MSBuildProgramFiles32)\Steam\steamapps\common\Kenshi\mods\LEAFMeitou</LeafDir>
+    <PathMap>$(MSBuildProjectDirectory)=PZASandbox,$([System.IO.Path]::GetFullPath('$(RagdollDir)'))=ActiveRagdoll,$([System.IO.Path]::GetFullPath('$(MotionDir)'))=Motion</PathMap>
+  </PropertyGroup>
+  <Import Project="local.props" Condition="'$(MeitouDir)' == '' And Exists('$(MSBuildThisFileDirectory)local.props')" />
+
+  <ItemGroup>
+    <Compile Include="$(RagdollDir)\mod\src\Core\*.cs" Link="Ragdoll\%(Filename)%(Extension)" />
+    <Compile Include="$(MotionDir)\src\LandingRules.cs;$(MotionDir)\src\SlopeStumbleRules.cs" Link="Motion\%(Filename)%(Extension)" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="Meitou.Core"><HintPath>$(MeitouDir)\Meitou.Core.dll</HintPath></Reference>
+    <Reference Include="Meitou.Data"><HintPath>$(MeitouDir)\Meitou.Data.dll</HintPath></Reference>
+    <Reference Include="Meitou.Simulation"><HintPath>$(MeitouDir)\Meitou.Simulation.dll</HintPath></Reference>
+    <Reference Include="MeitouClient"><HintPath>$(MeitouDir)\MeitouClient.dll</HintPath></Reference>
+    <Reference Include="0Harmony"><HintPath>$(MeitouDir)\0Harmony.dll</HintPath></Reference>
+    <Reference Include="LEAFMeitou"><HintPath>$(LeafDir)\LEAFMeitou.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="BepuPhysics"><HintPath>$(MeitouDir)\BepuPhysics.dll</HintPath></Reference>
+    <Reference Include="BepuUtilities"><HintPath>$(MeitouDir)\BepuUtilities.dll</HintPath></Reference>
+  </ItemGroup>
+  <Target Name="CheckDirs" BeforeTargets="ResolveAssemblyReferences;CoreCompile">
+    <Error Condition="!Exists('$(MeitouDir)\Meitou.Data.dll')" Text="Meitou.Data.dll not found. Copy src\local.props.example to src\local.props and set MeitouDir." />
+    <Error Condition="!Exists('$(LeafDir)\LEAFMeitou.dll')" Text="LEAF for Meitou not found: pass -p:LeafDir=..." />
+    <Error Condition="!Exists('$(RagdollDir)\mod\src\Core\ActiveRagdollRig.cs')" Text="Active Ragdoll source not found: pass -p:RagdollDir=..." />
+  </Target>
+</Project>

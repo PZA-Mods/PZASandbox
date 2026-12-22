@@ -1,0 +1,9 @@
+PZA Sandbox contains, unchanged:
+
+- Meitou 0.44.0 (MeitouClient.dll, Meitou.*.dll), GPLv3. Source: https://github.com/VlcekM/MeitouClient/tree/v0.44.0
+  These libraries come with Meitou:
+  BepuPhysics and BepuUtilities (Apache 2.0, https://github.com/bepu/bepuphysics2), Harmony (MIT, https://github.com/pardeike/Harmony),
+  Silk.NET (MIT, https://github.com/dotnet/Silk.NET), CoreMathSharp (MIT, https://github.com/andanteyk/CoreMathSharp).
+  Meitou's own notices: Meitou-NOTICES.md and Meitou-LICENSE-EXCEPTION.md.
+
+Kenshi belongs to Lo-Fi Games. No file of the game or of any mod is included.

@@ -1,0 +1,6 @@
+<Project>
+  <!-- Copy to local.props and set the folder that holds MeitouClient.dll. -->
+  <PropertyGroup>
+    <MeitouDir>C:\path\to\Meitou</MeitouDir>
+  </PropertyGroup>
+</Project>
