@@ -1,6 +1,6 @@
 # PZA Sandbox
 
-| Version | 0.4.1 (2026-12-22), test build |
+| Version | 0.4.2 (2026-12-23), test build |
 |---|---|
 | For | Kenshi on Windows 10 or 11 |
 | Author, licence | PZA, GPLv3 or later |
@@ -14,6 +14,7 @@ Watch Kenshi's fighters without starting the game. Pick a race, an outfit, a wea
 - **Two fighters.** They trade blows with the attacks and guards their weapons have.
 - **Drag and drop.** Put clips on a timeline for each fighter.
 - **Hits and ragdolls.** Click a body part to hit it, or knock the fighter out.
+- **Reset all.** One button puts everything back to how it was on the first start.
 - **Your own clips.** Add a folder with `.skeleton` files, and new ones show up as you export them.
 - **Moving cloth and hair**, if you have [LEAF for Meitou](https://github.com/PZA-Mods/LEAFMeitou) installed.
 

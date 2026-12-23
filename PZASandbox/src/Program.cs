@@ -84,10 +84,46 @@ static class Program
             MessageBox.Show(failed?.Message ?? "The game's files did not load.", "PZA Sandbox", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return 1;
         }
-        using var stage = new Stage(loaded, RagdollFolder(loaded));
-        using var second = new Stage(loaded, RagdollFolder(loaded)) { Tuning = stage.Tuning };
-        var window = new MainForm(loaded, stage, second, remembered, quiet: false);
-        if (Arg("--timing") is { } wanted)
+        if (Arg("--menus") is { } source) return Menus(loaded, source);
+        Rectangle? place = null;
+        while (true)
+        {
+            using var stage = new Stage(loaded, RagdollFolder(loaded));
+            using var second = new Stage(loaded, RagdollFolder(loaded)) { Tuning = stage.Tuning };
+            using var window = new MainForm(loaded, stage, second, remembered, quiet: false);
+            if (place is { } p) (window.StartPosition, window.Bounds) = (FormStartPosition.Manual, p);
+            if (place is null && args.Contains("--try-reset"))   // for a check: presses Reset all by itself after 5 s
+            {
+                var press = new System.Windows.Forms.Timer { Interval = 5000, Enabled = true };
+                press.Tick += (_, _) => { press.Stop(); window.ResetAll(); };
+            }
+            int code = Open(window, Arg("--timing"));
+            if (!window.ResetAsked) return code;
+            place = window.WindowState == FormWindowState.Normal ? window.Bounds : window.RestoreBounds;
+            remembered = remembered.Fresh();
+            remembered.Save();
+            (LeafDoor.WindSpeed, LeafDoor.Travel, Fighter.CorrectHold) = (0, 0, true);
+            LeafDoor.SetLevel("Normal");
+        }
+    }
+
+    /// <summary>Clicks through the lists of a real window; saves nothing.</summary>
+    static int Menus(GameData data, string source)
+    {
+        using var stage = new Stage(data, RagdollFolder(data));
+        using var second = new Stage(data, RagdollFolder(data)) { Tuning = stage.Tuning };
+        using var form = new MainForm(data, stage, second, new Remembered(), quiet: true);
+        int bad = 1;
+        Application.ThreadException += (_, e) => { Console.WriteLine("FAILED: " + e.Exception); Environment.Exit(3); };
+        form.Shown += async (_, _) => { form.Start(); try { bad = await form.CheckMenus(source); } catch (Exception e) { Console.WriteLine("FAILED: " + e); } form.Close(); };
+        Application.Run(form);
+        Console.WriteLine(bad == 0 ? "the lists work" : $"{bad} faults");
+        return bad;
+    }
+
+    static int Open(MainForm window, string? timing)
+    {
+        if (timing is { } wanted)
         {
             // Measures the real window for some seconds, then closes it.
             window.FrameTimes = [];
@@ -111,7 +147,7 @@ static class Program
         bool Flag(string name) => Environment.GetCommandLineArgs().Contains(name);
         float Number(string name, float none) => arg(name) is { } s ? float.Parse(s, CultureInfo.InvariantCulture) : none;
         Choice? Named(IReadOnlyList<Choice> list, string? name) => name is null ? null
-            : list.FirstOrDefault(c => c.Label.Equals(name, StringComparison.OrdinalIgnoreCase)) ?? list.FirstOrDefault(c => c.Label.Contains(name, StringComparison.OrdinalIgnoreCase)) ?? throw new KeyNotFoundException("no " + name);
+            : list.FirstOrDefault(c => c.Record?.StringId == name) ?? list.FirstOrDefault(c => c.Label.Equals(name, StringComparison.OrdinalIgnoreCase)) ?? list.FirstOrDefault(c => c.Label.Contains(name, StringComparison.OrdinalIgnoreCase)) ?? throw new KeyNotFoundException("no " + name);
 
         var race = Named(data.Races, arg("--race") ?? "Greenlander")!;
         LeafDoor.WindSpeed = Number("--wind", 0);

@@ -10,7 +10,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>PZASandbox</AssemblyName>
     <RootNamespace>PZA.Sandbox</RootNamespace>
-    <Version>0.4.1</Version>
+    <Version>0.4.2</Version>
     <ApplicationIcon>icon.ico</ApplicationIcon>
     <Authors>PZA</Authors>
     <Copyright>PZA, GPLv3 or later</Copyright>

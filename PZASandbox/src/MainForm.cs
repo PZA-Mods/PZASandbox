@@ -45,6 +45,9 @@ public sealed class Remembered : Person
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return new(); }
     }
 
+    /// <summary>As on the first start; only the folders the player picked stay.</summary>
+    public Remembered Fresh() => new() { Game = Game, ClipFolders = ClipFolders };
+
     public void Save()
     {
         try
@@ -64,7 +67,7 @@ sealed class Viewport : Control
     protected override void OnPaint(PaintEventArgs e) { }
 }
 
-public sealed class MainForm : Form
+public sealed partial class MainForm : Form
 {
     readonly GameData _data;
     readonly Stage[] _all;
@@ -74,6 +77,9 @@ public sealed class MainForm : Form
     readonly Choices _whoTabs;
     readonly Switch _twoSwitch, _best, _hold;
     readonly Words _news = new("", Skin.Dim, height: 30);
+    /// <summary>The window closed to open again with everything at its default.</summary>
+    public bool ResetAsked { get; private set; }
+    public void ResetAll() { ResetAsked = true; Close(); }
     /// <summary>The fighter the pages at the sides are about.</summary>
     int _who;
     /// <summary>The lanes play, and not each fighter's own clip.</summary>
@@ -192,8 +198,10 @@ public sealed class MainForm : Form
         _arena.SetItems(ArenaNames, ArenaNames[0]);
         var centre = new Pill("Center camera", CentreCamera, strong: true, Sign.Centre);
         _tips.SetToolTip(centre, "Back to the whole fighter, seen from the front (F)");
+        var reset = new Pill("Reset all", ResetAll);
+        _tips.SetToolTip(reset, "Everything as on the very first start: both fighters, gear, clips, lanes, ground and sliders. Your clip folders stay.");
         var camera = new Stack(8, 6, false, true, (centre, 0), (Look("Front", 0), 0), (Look("Side", MathF.PI / 2), 0), (Look("Back", MathF.PI), 0),
-            (new Pill("", () => Zoom(1), sign: Sign.Plus), 0), (new Pill("", () => Zoom(-1), sign: Sign.Minus), 0), (new Panel(), 1), (_arena, 0), (new Pill("Help", ToggleHelp), 0));
+            (new Pill("", () => Zoom(1), sign: Sign.Plus), 0), (new Pill("", () => Zoom(-1), sign: Sign.Minus), 0), (new Panel(), 1), (_arena, 0), (reset, 0), (new Pill("Help", ToggleHelp), 0));
 
         _play = new Pill("Pause", TogglePlay, sign: Sign.Pause);
         _time = new Slider("", 0, 1, 0.001f, 0, "", v => { if (_showing) _show.Seek(_show.Length * v, Stages); else if (_stage.Clip is { } c) _stage.ClipTime = c.Clip.Length * v; });
@@ -291,6 +299,9 @@ public sealed class MainForm : Form
             LANES
             Drag clips from the list onto lane A or B. Drag a block to move it, right-click it or pull it off to take it out.
             Clips fade into each other and go on from where the last one ended. Play lanes starts from the beginning.
+
+            RESET ALL
+            Above the stage: everything as on the very first start, both fighters too. Your clip folders stay in the list.
 
             CAMERA
             Drag: turn.  Right-drag: move.  Wheel or + and -: closer or farther.

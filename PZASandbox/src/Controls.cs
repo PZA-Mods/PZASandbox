@@ -334,6 +334,10 @@ sealed class Lines<T> : Drawn where T : class
         _top = Math.Clamp(_top, 0, Most);
     }
 
+    /// <summary>Scrolls a line into sight, and where its middle is (for the check).</summary>
+    public bool Reveal(T item) { for (int i = 0; i < _items.Count; i++) if (Equals(_items[i], item)) { _top = Math.Clamp(i * Line - Height / 3, 0, Most); return true; } return false; }
+    public int PlaceOf(T item) { for (int i = 0; i < _items.Count; i++) if (Equals(_items[i], item)) return S(4) + i * Line + Line / 2 - _top; return -1; }
+
     void Pick(int k)
     {
         if (k < 0 || k >= _items.Count) return;
@@ -453,6 +457,8 @@ sealed class SearchList<T> : Panel where T : class
     readonly SearchBox _search;
     readonly Lines<T> _list;
     readonly Chooser<string>? _from;
+    /// <summary>The sources, shown in the list's own place: a list opened over an open gear list would close that one.</summary>
+    readonly Lines<string>? _sources;
     IReadOnlyList<T> _all = [];
     readonly Func<T, string> _label;
     readonly Func<T, string>? _source;
@@ -465,9 +471,14 @@ sealed class SearchList<T> : Panel where T : class
         (_label, _source) = (label, source);
         _list = new Lines<T>(label) { Picked = t => { Current = t; Picked?.Invoke(t); }, Note = source, DragsOut = dragsOut };
         _search = new SearchBox(hint, _ => Fill());
-        if (source is not null) _from = new Chooser<string>("From", s => s, _ => Fill());
+        if (source is not null)
+        {
+            _from = new Chooser<string>("From", s => s, _ => { });
+            _sources = new Lines<string>(s => s) { Visible = false, Picked = s => { _from.SetItems(_from.Items, s); ShowSources(false); } };
+            _from.Instead = () => ShowSources(!_choosing);
+        }
         Controls.Add(_search); Controls.Add(_list);
-        if (_from is not null) Controls.Add(_from);
+        if (_from is not null) { Controls.Add(_from); Controls.Add(_sources); }
     }
 
     protected override void OnLayout(LayoutEventArgs e)
@@ -477,6 +488,7 @@ sealed class SearchList<T> : Panel where T : class
         _search.SetBounds(0, 0, Width, _search.Height);
         if (_from is not null) { _from.SetBounds(0, top, Width, _from.Height); top += _from.Height + gap; }
         _list.SetBounds(0, top, Width, Math.Max(0, Height - top));
+        _sources?.SetBounds(0, top, Width, Math.Max(0, Height - top));
     }
 
     public void SetItems(IReadOnlyList<T> items, T? current)
@@ -493,9 +505,20 @@ sealed class SearchList<T> : Panel where T : class
 
     public void Search() => _search.Box.Focus();
 
+    bool _choosing;
+    void ShowSources(bool on)
+    {
+        _choosing = on;
+        _search.Box.Text = "";
+        (_sources!.Visible, _list.Visible) = (on, !on);
+        Fill();
+        _search.Box.Focus();
+    }
+
     void Fill()
     {
         var words = _search.Box.Text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (_choosing) { _sources!.SetItems([.. _from!.Items.Where(s => words.All(w => s.Contains(w, StringComparison.OrdinalIgnoreCase)))], _from.Current); return; }
         string? from = _from?.Current is { } f && f != Everywhere ? f : null;
         _list.SetItems(words.Length == 0 && from is null ? _all : [.. _all.Where(i => (from is null || _source!(i) == from) && words.All(w => _label(i).Contains(w, StringComparison.OrdinalIgnoreCase)))], Current);
     }
@@ -514,11 +537,15 @@ sealed class Chooser<T> : Drawn where T : class
     public T? Current { get; private set; }
 
     public Chooser(string name, Func<T, string> label, Action<T> picked, int wide = 160, Func<T, string>? source = null) : base(32) => (_name, _label, _picked, _wide, _source, Width, AccessibleRole) = (name, label, picked, wide, source, LogicalToDeviceUnits(wide), AccessibleRole.ComboBox);
+    /// <summary>Called for a click instead of opening a list.</summary>
+    public Action? Instead;
+    public IReadOnlyList<T> Items => _items;
     public void SetItems(IReadOnlyList<T> items, T? current) { (_items, Current) = (items, current); Invalidate(); }
 
     protected override void OnClick(EventArgs e)
     {
         base.OnClick(e);
+        if (Instead is not null) { Instead(); return; }
         if (Environment.TickCount64 - _closed < 200) return;   // the click that closed it
         bool many = _items.Count > 14;
         var inside = new Panel { BackColor = Skin.Side, Padding = new Padding(S(8)) };
@@ -534,7 +561,8 @@ sealed class Chooser<T> : Drawn where T : class
         menu.Items.Add(host);
         search?.SetItems(_items, Current);
         lines?.SetItems(_items, Current);
-        menu.Closed += (_, _) => { _closed = Environment.TickCount64; BeginInvoke(menu.Dispose); };
+        var later = SynchronizationContext.Current!;   // not through this control: it may be gone by then
+        menu.Closed += (_, _) => { _closed = Environment.TickCount64; later.Post(_ => menu.Dispose(), null); };
         menu.HandleCreated += (_, _) => WindowLook.RoundCorners(menu.Handle);
         menu.Show(this, new Point(0, Height + S(4)));
         search?.Search();

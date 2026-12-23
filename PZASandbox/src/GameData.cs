@@ -82,13 +82,13 @@ public sealed partial class GameData
         [.. (s < 0 ? Db.OfType(FcsRecordType.Container).Where(r => r.GetInt("slot", -1) == 12) : Db.OfType(FcsRecordType.Armour).Where(r => r.GetInt("slot", 5) == s))
             .Select(Of).Where(c => c.Label.Length > 0).DistinctBy(c => (c.Label, c.Source)).OrderBy(c => char.IsLetterOrDigit(c.Label[0]) ? 0 : 1).ThenBy(c => c.Label, StringComparer.OrdinalIgnoreCase)]);
 
-    /// <summary>The best maker of a weapon and its best model: the weapon's own mod first, then the game's Cross, who makes Meitou.</summary>
+    /// <summary>The best maker of a weapon and its best model: the weapon's own mod first (there the one who lists this weapon), then the game's Cross, who makes Meitou.</summary>
     public (GameRecord Maker, GameRecord Model, int Level)? BestOf(GameRecord weapon)
     {
         static string Mod(string id) => id[(id.IndexOf('-') + 1)..];
         var all = _makers ??= [.. Db.OfType(FcsRecordType.WeaponManufacturer).SelectMany(m => m.GetReferences("weapon models").Select(r => (Maker: m, Model: Db.Find(r.TargetStringId), Level: r.Values.Value0))).Where(x => x.Model is not null).Select(x => (x.Maker, x.Model!, x.Level))];
         string mod = Mod(weapon.StringId);
-        return all.Count == 0 ? null : all.OrderByDescending(x => x.Level >= 75 && mod != "gamedata.base" && Mod(x.Maker.StringId) == mod).ThenByDescending(x => Mod(x.Maker.StringId) is "rebirth.mod" or "gamedata.base").ThenByDescending(x => x.Level).First();
+        return all.Count == 0 ? null : all.OrderByDescending(x => x.Level >= 75 && mod != "gamedata.base" && Mod(x.Maker.StringId) == mod).ThenByDescending(x => mod != "gamedata.base" && Mod(x.Maker.StringId) == mod && x.Maker.GetReferences("weapon types").Any(r => r.TargetStringId == weapon.StringId)).ThenByDescending(x => Mod(x.Maker.StringId) is "rebirth.mod" or "gamedata.base").ThenByDescending(x => x.Level).First();
     }
     List<(GameRecord Maker, GameRecord Model, int Level)>? _makers;
 
