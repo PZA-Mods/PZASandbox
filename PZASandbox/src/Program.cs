@@ -3,6 +3,7 @@
 // PZASandbox.exe --check         tries races, clips, grounds and hits without a window; exit code 0 when all is well
 // PZASandbox.exe --smooth        only the smoothness part of the check; --offsets measures how well the physics bodies cover the fighter
 // PZASandbox.exe --leaf --every 1   every garment, haircut and bead string LEAF moves, once; --first <n> starts later, for several at once
+// PZASandbox.exe --update        fetches the newest version from GitHub and puts it in place; --updater checks the updater itself, without the net
 // PZASandbox.exe --timing <s>    the window for some seconds, then its frame times
 // PZASandbox.exe --shot <png>    one picture without showing a window (see README for its options)
 
@@ -34,6 +35,11 @@ static class Program
         CultureInfo.DefaultThreadCurrentCulture = CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
         string? Arg(string name) => Array.IndexOf(args, name) is >= 0 and var i && i + 1 < args.Length ? args[i + 1] : null;
         bool offsets = args.Contains("--offsets"), smooth = args.Contains("--smooth"), leaf = args.Contains("--leaf"), grip = args.Contains("--grip"), check = grip || args.Contains("--gear") || offsets || smooth || leaf || args.Contains("--check"), shot = args.Contains("--shot");
+        if (args.Contains("--update") || args.Contains("--updater"))
+        {
+            if (!Console.IsOutputRedirected) AttachConsole(-1);
+            return args.Contains("--update") ? Updater.Now() : Check.Updates();
+        }
         if (check || shot)
         {
             if (!Console.IsOutputRedirected) AttachConsole(-1);
@@ -47,6 +53,7 @@ static class Program
             catch (Exception e) { Console.WriteLine("FAILED: " + e); return 2; }
         }
 
+        Updater.Tidy();
         ApplicationConfiguration.Initialize();
         Application.SetColorMode(SystemColorMode.Dark);
         using var splash = new Form
@@ -97,7 +104,15 @@ static class Program
                 var press = new System.Windows.Forms.Timer { Interval = 5000, Enabled = true };
                 press.Tick += (_, _) => { press.Stop(); window.ResetAll(); };
             }
+            window.PressUpdate = args.Contains("--try-update");
             int code = Open(window, Arg("--timing"));
+            if (window.UpdateReady)
+            {
+                try { Updater.Swap(); }
+                catch (Exception e) when (Updater.Failed(e)) { MessageBox.Show("The new version could not be put in place: " + e.Message + "\n\nThis one still works.", "PZA Sandbox", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+                Updater.Restart();
+                return 0;
+            }
             if (!window.ResetAsked) return code;
             place = window.WindowState == FormWindowState.Normal ? window.Bounds : window.RestoreBounds;
             remembered = remembered.Fresh();

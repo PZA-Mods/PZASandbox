@@ -1,6 +1,6 @@
 # PZA Sandbox
 
-| Version | 0.4.2 (2026-12-23), test build |
+| Version | 0.5.0 (2026-12-23), test build |
 |---|---|
 | For | Kenshi on Windows 10 or 11 |
 | Author, licence | PZA, GPLv3 or later |
@@ -26,6 +26,8 @@ It only reads your Kenshi files and changes nothing in them.
 3. Run `PZASandbox.exe`. Windows may warn about an unknown program, because it is not signed.
 
 If Kenshi is not found by itself, the program asks for its folder. F1 shows the help.
+
+**Updates:** at the start it asks GitHub for a newer version. If there is one, an orange Update button shows at the top right. One click fetches it, puts it in place and restarts. Nothing about you or your PC is sent.
 
 ## Good to know
 - This is an early test build. So far it has only been tried on the author's PC.

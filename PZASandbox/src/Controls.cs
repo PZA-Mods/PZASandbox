@@ -146,6 +146,7 @@ sealed class Pill : Drawn
 
     void Fit() => Width = (Text.Length > 0 ? TextRenderer.MeasureText(Text, Font, Size.Empty, TextFormatFlags.NoPadding).Width + S(24) : S(30)) + (_sign != Sign.None && Text.Length > 0 ? S(18) : 0);
     public void Set(string text, Sign sign) { (Text, _sign) = (text, sign); Invalidate(); }
+    public void Say(string text) { Text = text; Fit(); Invalidate(); }
     protected override void OnClick(EventArgs e) { base.OnClick(e); _click(); }
 
     protected override void Draw(Graphics g)
@@ -619,7 +620,17 @@ sealed class TitleBar : Drawn
     readonly Form _form;
     static readonly Color[] s_lights = [Color.FromArgb(255, 95, 87), Color.FromArgb(254, 188, 46), Color.FromArgb(40, 200, 64)];
 
-    public TitleBar(Form form) : base(44) => (_form, Dock, BackColor) = (form, DockStyle.Fill, Skin.Side);
+    readonly Pill _update;
+    /// <summary>The button at the right end, there only while there is something to say: null hides it.</summary>
+    public void Offer(string? text) { if (text is not null) _update.Say(text); _update.Visible = text is not null; PlaceUpdate(); }
+    void PlaceUpdate() => _update.Location = new Point(Width - _update.Width - S(10), (Height - _update.Height) / 2);
+    protected override void OnSizeChanged(EventArgs e) { base.OnSizeChanged(e); if (_update is not null) PlaceUpdate(); }
+
+    public TitleBar(Form form, Action update) : base(44)
+    {
+        (_form, Dock, BackColor) = (form, DockStyle.Fill, Skin.Side);
+        Controls.Add(_update = new Pill("", update, strong: true) { Visible = false });
+    }
 
     RectangleF Light(int k) => new(S(16 + 21 * k), (Height - S(13)) / 2f, S(13), S(13));
     int At(Point p) => Enumerable.Range(0, 3).FirstOrDefault(k => RectangleF.Inflate(Light(k), S(4), S(6)).Contains(p), -1);

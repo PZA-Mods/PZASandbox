@@ -6,7 +6,7 @@ using System.Numerics;
 
 namespace PZA.Sandbox;
 
-static class Check
+static partial class Check
 {
     static int s_bad;
 

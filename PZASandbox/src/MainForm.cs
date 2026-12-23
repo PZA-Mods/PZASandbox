@@ -133,7 +133,7 @@ public sealed partial class MainForm : Form
     {
         (_data, _all, _memory, _quiet, _show) = (data, [stage, second], memory, quiet, new Show(data));
         _people = [memory, memory.B ??= Opponent(data)];
-        Text = "PZA Sandbox";
+        Text = "PZA Sandbox " + Updater.Mine;
         if (Environment.ProcessPath is { } program) Icon = Icon.ExtractAssociatedIcon(program);
         AutoScaleMode = AutoScaleMode.None;   // sizes are asked for in device units below
         (Font, BackColor, ForeColor, KeyPreview, StartPosition) = (Skin.Normal, Skin.Back, Skin.Text, true, FormStartPosition.CenterScreen);
@@ -227,7 +227,7 @@ public sealed partial class MainForm : Form
         foot.Height = LogicalToDeviceUnits(26);
         var middle = new Stack(0, 0, false, false, (camera, 0), (stagePanel, 1), (lanes, 0), (bar, 0), (foot, 0)) { Dock = DockStyle.Fill, Margin = Padding.Empty };
 
-        _title = new TitleBar(this) { Margin = Padding.Empty };
+        _title = new TitleBar(this, Update_) { Margin = Padding.Empty };
         var all = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 2, Margin = Padding.Empty };
         all.RowStyles.Add(new RowStyle(SizeType.Absolute, _title.Height)); all.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         all.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, LogicalToDeviceUnits(300))); all.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); all.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, LogicalToDeviceUnits(310)));
@@ -299,6 +299,10 @@ public sealed partial class MainForm : Form
             LANES
             Drag clips from the list onto lane A or B. Drag a block to move it, right-click it or pull it off to take it out.
             Clips fade into each other and go on from where the last one ended. Play lanes starts from the beginning.
+
+            NEW VERSIONS
+            At the start the program asks GitHub for a newer version. An orange Update button then shows at the top right: it fetches
+            the new version, puts it in place and starts it. Nothing about you or your PC is sent.
 
             RESET ALL
             Above the stage: everything as on the very first start, both fighters too. Your clip folders stay in the list.
@@ -375,6 +379,44 @@ public sealed partial class MainForm : Form
         foreach (var root in ClipLibrary.DefaultRoots().Concat(_memory.ClipFolders)) _library.Add(root);
         _library.Changed += path => { try { BeginInvoke(() => Exported(path)); } catch (InvalidOperationException) { } };
         ListLab();
+        LookForUpdate();
+    }
+
+    NewVersion? _newer;
+    bool _fetching;
+    /// <summary>The window closed for the new version to take this one's place.</summary>
+    public bool UpdateReady { get; private set; }
+    /// <summary>For a check: presses the button by itself.</summary>
+    public bool PressUpdate;
+
+    async void LookForUpdate()
+    {
+        try { _newer = await Task.Run(Updater.Look); }
+        catch (Exception e) when (Updater.Failed(e)) { return; }   // no net: no matter
+        if (IsDisposed || _newer is null) return;
+        _title.Offer($"Update to {_newer.Number}");
+        if (PressUpdate) { await Task.Delay(4000); Update_(); }
+    }
+
+    async void Update_()
+    {
+        if (_newer is not { } v || _fetching) return;
+        _fetching = true;
+        _title.Offer("Fetching the update");
+        try
+        {
+            await Task.Run(() => Updater.Fetch(v, p => { try { BeginInvoke(() => _title.Offer($"Fetching {p}%")); } catch (InvalidOperationException) { } }));
+            if (IsDisposed) return;
+            UpdateReady = true;
+            Close();
+        }
+        catch (Exception e) when (Updater.Failed(e))
+        {
+            if (IsDisposed) return;
+            _title.Offer("Try the update again");
+            Say("The update did not work: " + e.Message);
+        }
+        finally { _fetching = false; }
     }
 
     /// <summary>Starts drawing and builds the first fighter.</summary>
