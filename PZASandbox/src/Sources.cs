@@ -12,7 +12,25 @@ namespace PZA.Sandbox;
 public sealed partial class GameData
 {
     public const string Vanilla = "Vanilla";
-    static readonly HashSet<string> s_base = new(["gamedata.base", "Newwworld.mod", "Dialogue.mod", "rebirth.mod"], StringComparer.OrdinalIgnoreCase);
+    static readonly HashSet<string> s_base = new([
+        "gamedata.base", "Newwworld.mod", "Dialogue.mod", "rebirth.mod",
+        // The files Lo-Fi worked in before they were merged into those four: the ids of the game's own records still carry their names.
+        "otto.mod", "nodes_otto.mod", "Cannibals.mod", "furniture_otto.mod", "lights_otto.mod", "Walls2.mod", "TwoStorey.mod", "walls.mod", "D-TwoStorey.mod",
+        "small_changes_otto.mod", "new_furniture_otto.mod", "Walls.mod", "changes_otto.mod", "nodes_otto1.mod", "farm.mod", "__Southern hive.mod", "__March 18.mod",
+        "Boneyard Wolf.mod", "Copper drill.mod", "TwoStorey.mod.STOCK", "D-TwoStorey.mod.STOCK", "Newwworld.mod.STOCK", "gamedata.base.STOCK", "small_changes_otto.mod.STOCK",
+        "Cannibals.mod.STOCK", "gamedata.quack", "chareditor.mod", "Dialogue (10).mod", "Dialogue (11) (2).mod", "Dialogue (7).mod", "Escapes.mod", "D-Dialogue.mod", "arg.mod",
+        "october 17.mod", "__Tengu's vault.mod", "__september20.mod", "November.mod", "__december17.mod", "__Mourn.mod", "Mourn.mod", "Spanish swaps.mod", "__May 18.mod",
+        "__May 18 2.mod", "__world reactions NE.mod", "__world reactions W.mod", "__world reactions.mod", "__world reactions Shek.mod", "__world reactions Slavers.mod",
+        "__November6.mod", "armor_otto.mod", "clothes_v2.mod", "chris_r.mod", "clothes_v1.mod", "BODY", "Newwworld Plus.mod", "limbs.mod", "__Fixes.mod", "hair_fix_otto.mod",
+        "Ark Haircuts.mod", "stick_people.mod", "__world reactios swamp.mod", "__SE world states.mod", "__dont commit.mod", "dialogue-01.mod", "D-dialogue-02.mod",
+        "D-dialogue-01.mod", "dialogue-02.mod", "mil.mod", "Dialogue (4).mod", "Dialogue (12).mod", "Dialogue (10) (2).mod", "___March 2.mod", "__october 17.mod",
+        "__June 18.mod", "__November2.mod", "__November3.mod", "__additions.mod", "Recruits Dialogue.mod", "Dialogue (6).mod", "Portuguese wordswaps.mod", "__october 17 2.mod",
+        "__November.mod", "Fixes.mod", "small_changes_otto.mod.TECH.1", "armor_otto.mod.TECH.1", "gamedata.base.TECH.1", "clothes_v2.mod.TECH.1", "chris_r.mod.TECH.1",
+        "rebirth.mod.TECH.1", "clothes_v1.mod.TECH.1", "Newwworld.mod.TECH.1", "BODY.TECH.1", "Dialogue.mod.TECH.1", "changes_otto.mod.TECH.1", "Newwworld Plus.mod.TECH.1",
+        "animation.mod", "sfx.mod", "Seto.mod", "biome_tweak.mod", "D-otto.mod", "platform_otto.mod", "D-Newwworld.mod", "OutpostFloorSwaps.mod", "Animal Feeder.mod",
+        "__Jan18.mod", "__February 18.mod", "__November 4.mod", "__November5.mod", "__November7.mod", "__November8.mod", "__December1.mod", "June 2019.mod", "lanterns_otto.mod",
+        "emissive_fix_otto.mod", "gamedata.baseold", "D-clothes_v2.mod", "foodstuff.mod", "squad.mod", "__Pacifier faction.mod", "__Pacifier.mod", "__April 18.mod",
+        "color_schemes_otto.mod", "vurt.mod", "D-vurt.mod", "crafting.mod", "weather.mod", "weather_otto.mod", "weather_otto1.mod", "nodes_furniture1_otto.mod"], StringComparer.OrdinalIgnoreCase);
 
     /// <summary>The mod that made a record: its id ends in the file it was made in. A mod that only changes a vanilla record does not make it its own.</summary>
     public static string SourceOf(string id)

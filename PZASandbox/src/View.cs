@@ -14,16 +14,22 @@ public sealed class Camera
     public float Yaw = 0.5f, Pitch = 0.12f, Distance = 48f;
     public Vector3 Target = new(0, 10, 0);
 
-    public Vector3 Forward => -new Vector3(MathF.Sin(Yaw) * MathF.Cos(Pitch), MathF.Sin(Pitch), MathF.Cos(Yaw) * MathF.Cos(Pitch));
-    public Vector3 Eye => Target - Forward * Distance;
+    /// <summary>A title screen location: then its own fixed view is the camera.</summary>
+    public PlaceView? Place;
+
+    public Vector3 Forward => Place is { } p ? p.Forward : -new Vector3(MathF.Sin(Yaw) * MathF.Cos(Pitch), MathF.Sin(Pitch), MathF.Cos(Yaw) * MathF.Cos(Pitch));
+    public Vector3 Eye => Place is { } p ? p.Eye : Target - Forward * Distance;
     public Matrix4x4 View => Matrix4x4.CreateLookAt(Eye, Target, Vector3.UnitY);
     /// <summary>OpenGL's depth range is -1..1, System.Numerics makes 0..1; the last matrix stretches it.</summary>
     public Matrix4x4 Projection(float aspect) => Matrix4x4.CreatePerspectiveFieldOfView(0.65f, aspect, 0.5f, 3000f) * ToGl;
     public static readonly Matrix4x4 ToGl = new(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2, 0, 0, 0, -1, 1);
 
+    public Matrix4x4 ViewProjection(float aspect) => Place is { } p ? p.ViewProjection(aspect) : View * Projection(aspect);
+
     /// <summary>The ray through a point of the picture, x and y 0..1 from its top left.</summary>
     public Vector3 Ray(float x, float y, float aspect)
     {
+        if (Place is { } p) return p.Ray(x, y, aspect);
         var right = Vector3.Normalize(Vector3.Cross(Forward, Vector3.UnitY));
         var up = Vector3.Cross(right, Forward);
         float h = MathF.Tan(0.65f / 2);
@@ -44,9 +50,10 @@ public sealed unsafe class View : IDisposable
     const string MeshVs = Common + """
 
         layout(location = 0) in vec3 aPos; layout(location = 1) in vec3 aNormal; layout(location = 2) in vec2 aUv; layout(location = 3) in vec4 aBones; layout(location = 4) in vec4 aWeights;
-        out vec3 vPos; out vec3 vNormal; out vec2 vUv; out vec4 vSun;
+        out vec3 vPos; out vec3 vNormal; out vec2 vUv; out vec4 vSun; out vec3 vRest;
         void main()
         {
+            vRest = aPos;
             vec4 p = vec4(aPos, 1.0); vec3 n = aNormal;
             if (skinned != 0)
             {
@@ -59,9 +66,10 @@ public sealed unsafe class View : IDisposable
         }
         """;
     const string MeshFs = """
-        in vec3 vPos; in vec3 vNormal; in vec2 vUv; in vec4 vSun;
+        in vec3 vPos; in vec3 vNormal; in vec2 vUv; in vec4 vSun; in vec3 vRest;
         uniform sampler2D image; uniform sampler2DShadow shadow;
-        uniform vec4 sun, eye, look;   // look: x cut-off alpha, y has a picture, z is ground, w is the shadow pass
+        uniform int place;   // 1 in a location: no studio haze, more light from the ground
+        uniform vec4 sun, eye, look, blood;   // look: x cut-off alpha, y has a picture, z is ground, w is the shadow pass
         out vec4 colour;
         float lit()
         {
@@ -71,6 +79,13 @@ public sealed unsafe class View : IDisposable
             for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) sum += texture(shadow, vec3(s.xy + vec2(x, y) / 2048.0, s.z - 0.0012));
             return sum / 9.0;
         }
+        float hash(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+        float noise(vec3 x)
+        {
+            vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
+            return mix(mix(mix(hash(i), hash(i + vec3(1,0,0)), f.x), mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
+                       mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x), mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y), f.z);
+        }
         float grid(vec2 p, float size)
         {
             vec2 g = abs(fract(p / size - 0.5) - 0.5) * size / max(fwidth(p), vec2(1e-5));
@@ -79,11 +94,24 @@ public sealed unsafe class View : IDisposable
         void main()
         {
             vec4 c = look.y > 0.5 ? texture(image, vUv) : vec4(0.55, 0.55, 0.57, 1.0);
-            if (c.a < look.x) discard;
+            if (look.z < 0.5 && c.a < look.x) discard;
             if (look.w > 0.5) { colour = vec4(1.0); return; }
+            if (look.z > 1.5)
+            {
+                float line = max(grid(vPos.xz, 10.0) * 0.5, grid(vPos.xz, 100.0)) * look.x;
+                colour = mix(vec4(0.0, 0.0, 0.0, (1.0 - lit()) * 0.55), vec4(0.2, 1.0, 0.9, 0.8), line);
+                return;
+            }
             vec3 n = normalize(vNormal);
             if (!gl_FrontFacing) n = -n;
             vec3 base = pow(c.rgb, vec3(2.2));
+            if (blood.x > 0.0)
+            {
+                // Splashes that stay on the body: more of it the bloodier, mostly on the chest and arms.
+                float f = noise(vRest * 0.9) * 0.6 + noise(vRest * 2.7) * 0.28 + noise(vRest * 7.0) * 0.12;
+                float wet = smoothstep(0.0, 0.07, f - (0.80 - blood.x * 0.36));
+                base = mix(base, vec3(0.075, 0.003, 0.002), wet * 0.94);
+            }
             if (look.z > 0.5)
             {
                 n = normalize(cross(dFdx(vPos), dFdy(vPos)));
@@ -97,9 +125,9 @@ public sealed unsafe class View : IDisposable
             vec3 h = normalize(sun.xyz + normalize(eye.xyz - vPos));
             float sky = n.y * 0.5 + 0.5;
             float rim = pow(1.0 - max(dot(n, normalize(eye.xyz - vPos)), 0.0), 4.0) * (look.z > 0.5 ? 0.0 : 0.05);
-            vec3 light = vec3(2.2, 2.05, 1.85) * d + mix(vec3(0.26, 0.25, 0.24), vec3(0.50, 0.55, 0.63), sky);
+            vec3 light = vec3(2.2, 2.05, 1.85) * d + mix(vec3(0.26, 0.25, 0.24), vec3(0.50, 0.55, 0.63), sky) * (1.0 + 0.5 * float(place));
             vec3 outc = base * light + vec3(pow(max(dot(n, h), 0.0), 28.0)) * 0.07 * d * (1.0 - look.z) + rim;
-            outc = mix(outc, vec3(0.0452, 0.0509, 0.0593), clamp((distance(eye.xyz, vPos) - 250.0) / 900.0, 0.0, 1.0));
+            outc = mix(outc, vec3(0.0452, 0.0509, 0.0593), clamp((distance(eye.xyz, vPos) - 250.0) / 900.0, 0.0, 1.0) * (1.0 - float(place)));
             outc = outc / (outc * 0.35 + 1.0) * 1.15;
             colour = vec4(pow(outc, vec3(1.0 / 2.2)), 1.0);
         }
@@ -111,10 +139,21 @@ public sealed unsafe class View : IDisposable
         """;
     const string LineFs = "in vec4 vColour; out vec4 colour; void main() { colour = vColour; }";
 
+    const string BackVs = """
+        uniform vec4 part; out vec2 vUv;
+        void main()
+        {
+            vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);
+            vUv = vec2(p.x, -p.y) * part.xy * 0.5 + 0.5 + part.zw;
+            gl_Position = vec4(p, 0.0, 1.0);
+        }
+        """;
+    const string BackFs = "uniform sampler2D image; in vec2 vUv; out vec4 colour; void main() { colour = vec4(texture(image, vUv).rgb, 1.0); }";
+
     [StructLayout(LayoutKind.Sequential)]
     struct LineVertex(Vector3 p, uint c) { public Vector3 P = p; public uint C = c; }
 
-    readonly GlProgram _mesh, _line;
+    readonly GlProgram _mesh, _line, _back;
     readonly uint _bones, _lineVao, _lineVbo, _shadowTex, _shadowFbo;
     uint _msFbo, _msColour, _msDepth, _outFbo, _outTex;
     int _w, _h;
@@ -128,6 +167,7 @@ public sealed unsafe class View : IDisposable
         _mesh = new GlProgram(MeshVs, MeshFs);
         _mesh.Block("Bones", 0);
         _line = new GlProgram(LineVs, LineFs);
+        _back = new GlProgram(BackVs, BackFs);
         _bones = Gen(GenBuffers);
         BindBuffer(UniformBuffer, _bones);
         BufferData(UniformBuffer, 256 * 64, null, StreamDraw);
@@ -238,14 +278,16 @@ public sealed unsafe class View : IDisposable
     public void Draw(IReadOnlyList<Stage> stages, Camera camera, int w, int h, bool bodies, bool ghost, Vector3? aim)
     {
         Resize(w, h);
-        var vp = camera.View * camera.Projection((float)w / h);
+        var vp = camera.ViewProjection((float)w / h);
+        var place = camera.Place;
+        var sun = place?.Sun ?? Sun;
         var centre = camera.Target;
-        var sunProj = Matrix4x4.CreateLookAt(centre + Sun * 150, centre, Vector3.UnitZ) * Matrix4x4.CreateOrthographic(90, 90, 1, 400) * Camera.ToGl;
+        var sunProj = Matrix4x4.CreateLookAt(centre + sun * 150, centre, Vector3.UnitZ) * Matrix4x4.CreateOrthographic(90, 90, 1, 400) * Camera.ToGl;
 
         Enable(DepthTest); DepthFunc(0x201); DepthMask(1); Disable(Blend); Disable(CullFace);
         _mesh.Use();
         _mesh.Set("image", 0); _mesh.Set("shadow", 1);
-        _mesh.Set("sunProj", sunProj); _mesh.Set("sun", Sun); _mesh.Set("eye", camera.Eye);
+        _mesh.Set("sunProj", sunProj); _mesh.Set("sun", sun); _mesh.Set("eye", camera.Eye); _mesh.Set("place", place is null ? 0 : 1);
 
         BindFramebuffer(Framebuffer, _shadowFbo);
         GL.Viewport(0, 0, ShadowSize, ShadowSize);
@@ -254,6 +296,7 @@ public sealed unsafe class View : IDisposable
         _mesh.Set("viewProj", sunProj);
         Enable(PolygonOffsetFill); PolygonOffset(2, 4);
         foreach (var s in stages) Meshes(s, 1);
+        Things(1);
         Disable(PolygonOffsetFill);
 
         BindFramebuffer(Framebuffer, _msFbo);
@@ -261,19 +304,108 @@ public sealed unsafe class View : IDisposable
         Enable(Multisample);
         ClearColor(0.235f, 0.25f, 0.27f, 1);
         Clear(0x4100);
+        if (place is not null) { Walls(place, vp); Backdrop(place, (float)w / h); }
         ActiveTexture(0x84C1); BindTexture(Tex2D, _shadowTex);
+        _mesh.Use();
         _mesh.Set("viewProj", vp);
         if (_ground is { } g)
         {
-            _mesh.Set("world", Matrix4x4.Identity); _mesh.Set("skinned", 0); _mesh.Set("look", new Vector4(0, 0, 1, 0));
+            _mesh.Set("blood", Vector4.Zero);
+            _mesh.Set("world", Matrix4x4.Identity); _mesh.Set("skinned", 0); _mesh.Set("look", new Vector4(place is { Grid: true } ? 1 : 0, 0, place is null ? 1 : 2, 0));
+            if (place is not null) { Enable(Blend); BlendFunc(0x302, 0x303); }   // on a photograph the ground is only its shadows
             BindVertexArray(g.Vao); DrawElements(Triangles, g.Count, UInt, null);
+            Disable(Blend);
         }
         foreach (var s in stages) Meshes(s, 0);
+        Things(0);
         foreach (var s in stages) Lines(s, vp, bodies, ghost, aim);
+        Marks(vp, w, h);
 
         BindFramebuffer(ReadFbo, _msFbo); BindFramebuffer(DrawFbo, _outFbo);
         BlitFramebuffer(0, 0, w, h, 0, 0, w, h, 0x4000, 0x2600);
         Check("draw");
+    }
+
+    Mesh? _walls;
+    Floors? _wallsOf;
+    Vector3 _wallsAt;
+
+    /// <summary>The location's buildings, only as far as they are in the way: the photograph is drawn over them, and whoever is behind them stays hidden.</summary>
+    void Walls(PlaceView place, Matrix4x4 vp)
+    {
+        var floors = Floors.Now(place.Place);
+        if (!ReferenceEquals(floors, _wallsOf))
+        {
+            if (_walls is not null) Free(_walls);
+            _walls = null;
+            _wallsOf = floors;
+            if (floors is { Seen.Length: > 0 })
+            {
+                _wallsAt = place.Origin;     // the world is wide: counted from near by
+                var v = new Vertex[floors.Seen.Length];
+                var ix = new uint[v.Length];
+                for (int i = 0; i < v.Length; i++) (v[i], ix[i]) = (new Vertex { Position = floors.Seen[i] - _wallsAt, Normal = Vector3.UnitY }, (uint)i);
+                _walls = Upload(v, ix, null);
+            }
+        }
+        if (_walls is null) return;
+        _mesh.Use();
+        _mesh.Set("viewProj", vp); _mesh.Set("skinned", 0); _mesh.Set("blood", Vector4.Zero);
+        _mesh.Set("world", Matrix4x4.CreateTranslation(_wallsAt - place.Origin) * Matrix4x4.CreateRotationY(-place.Turn));
+        _mesh.Set("look", new Vector4(0, 0, 2, 1));
+        Enable(PolygonOffsetFill); PolygonOffset(1, 4);
+        BindVertexArray(_walls.Vao); DrawElements(Triangles, _walls.Count, UInt, null);
+        Disable(PolygonOffsetFill);
+    }
+
+    uint _photo;
+    RgbaImage? _photoOf;
+
+    /// <summary>The location's photograph over the whole picture, behind everything.</summary>
+    void Backdrop(PlaceView place, float aspect)
+    {
+        if ((place.Photo ?? place.Plate) is not { } photo) return;
+        if (_photoOf != photo)
+        {
+            Del(DeleteTextures, _photo);
+            _photo = Gen(GenTextures);
+            ActiveTexture(0x84C0); BindTexture(Tex2D, _photo);
+            fixed (byte* p = photo.Pixels) TexImage2D(Tex2D, 0, (int)Rgba8, photo.Width, photo.Height, 0, Rgba, UByte, p);
+            foreach (var (k, v) in new[] { (0x2801u, 0x2601), (0x2800u, 0x2601), (0x2802u, 0x812F), (0x2803u, 0x812F) }) TexParameteri(Tex2D, k, v);
+            _photoOf = photo;
+        }
+        _back.Use();
+        _back.Set("image", 0);
+        float wide = place.PhotoAspect / aspect;
+        var part = wide > 1 ? new Vector2(1 / wide, 1) : new Vector2(1, wide);
+        var middle = place.Middle(aspect) * part / 2;
+        _back.Set("part", new Vector4(part.X / place.Zoom, part.Y / place.Zoom, middle.X, -middle.Y));
+        ActiveTexture(0x84C0); BindTexture(Tex2D, _photo);
+        Disable(DepthTest); DepthMask(0);
+        BindVertexArray(_lineVao); DrawArrays(Triangles, 0, 3);
+        Enable(DepthTest); DepthMask(1);
+        Check("backdrop");
+    }
+
+    /// <summary>Things that stand about, drawn as they are.</summary>
+    public IReadOnlyList<Prop> Props = [];
+    readonly Dictionary<Prop, Mesh> _props = new(ReferenceEqualityComparer.Instance);
+
+    void Things(float shadowPass)
+    {
+        foreach (var gone in _props.Keys.Except(Props).ToList()) { _props.Remove(gone, out var m); Free(m!); }
+        foreach (var p in Props)
+        {
+            ActiveTexture(0x84C0);
+            if (!_props.TryGetValue(p, out var m)) _props[p] = m = Upload(p.Part.Vertices, p.Part.Indices, p.Part.Image);
+            _mesh.Set("world", p.World);
+            _mesh.Set("skinned", 0);
+            _mesh.Set("blood", Vector4.Zero);
+            _mesh.Set("look", new Vector4(p.Part.Cut, m.Tex != 0 ? 1 : 0, 0, shadowPass));
+            BindTexture(Tex2D, m.Tex);
+            BindVertexArray(m.Vao);
+            DrawElements(Triangles, m.Count, UInt, null);
+        }
     }
 
     void Meshes(Stage stage, float shadowPass)
@@ -292,6 +424,7 @@ public sealed unsafe class View : IDisposable
             if (!f.Visible(p, stage.WeaponDrawn)) continue;
             _mesh.Set("world", stage.PartWorld[i]);
             _mesh.Set("skinned", p.Bone < 0 ? 1 : 0);
+            _mesh.Set("blood", new Vector4(shadowPass > 0 ? 0 : stage.Blood, 0, 0, 0));
             _mesh.Set("look", new Vector4(p.Cut, _parts[i].Tex != 0 ? 1 : 0, 0, shadowPass));
             BindTexture(Tex2D, _parts[i].Tex);
             BindVertexArray(_parts[i].Vao);
@@ -324,6 +457,33 @@ public sealed unsafe class View : IDisposable
         }
     }
 
+    /// <summary>Rings on the ground under those who are chosen.</summary>
+    public IReadOnlyList<(Vector3 At, float Wide)> Rings = [];
+    /// <summary>The box that is being drawn round some: two corners, -1..1 with y up.</summary>
+    public (Vector2 A, Vector2 B)? Box;
+
+    void Marks(Matrix4x4 vp, int w, int h)
+    {
+        _lines.Clear();
+        foreach (var ring in Rings)
+            for (int k = 0; k < 40; k++)
+            {
+                Vector3 On(int i) => ring.At + new Vector3(MathF.Cos(i * MathF.Tau / 40), 0.03f, MathF.Sin(i * MathF.Tau / 40)) * ring.Wide;
+                Line(On(k), On(k + 1), Rgb(1, 0.55f, 0.15f));
+            }
+        Flush(vp);
+        if (Box is not { } box) return;
+        _lines.Clear();
+        for (int k = 0; k < 2; k++)
+        {
+            var one = new Vector2(2f / w, 2f / h) * k;
+            var (a, b) = (Vector2.Min(box.A, box.B) + one, Vector2.Max(box.A, box.B) - one);
+            Vector3[] c = [new(a, 0), new(b.X, a.Y, 0), new(b, 0), new(a.X, b.Y, 0)];
+            for (int i = 0; i < 4; i++) Line(c[i], c[(i + 1) % 4], Rgb(1, 0.55f, 0.15f));
+        }
+        Flush(Matrix4x4.Identity);
+    }
+
     void Lines(Stage stage, Matrix4x4 vp, bool bodies, bool ghost, Vector3? aim)
     {
         _lines.Clear();
@@ -340,6 +500,11 @@ public sealed unsafe class View : IDisposable
             foreach (var (_, a, b) in stage.Segments(g, stage.ClipBonePosition)) Line(a, b, Rgb(0.35f, 0.75f, 1f));
         if (aim is { } at)
             foreach (var axis in new[] { Vector3.UnitX, Vector3.UnitY, Vector3.UnitZ }) Line(at - axis * 0.7f, at + axis * 0.7f, Rgb(1, 0.85f, 0.3f));
+        Flush(vp);
+    }
+
+    void Flush(Matrix4x4 vp)
+    {
         if (_lines.Count == 0) return;
         Disable(DepthTest);
         _line.Use();
@@ -372,6 +537,7 @@ public sealed unsafe class View : IDisposable
     public void Dispose()
     {
         foreach (var l in _fighters.Values) l.ForEach(Free);
+        foreach (var m in _props.Values) Free(m);
         if (_ground is not null) Free(_ground);
         DropTargets();
         Del(DeleteFramebuffers, _shadowFbo); Del(DeleteTextures, _shadowTex); Del(DeleteBuffers, _bones); Del(DeleteBuffers, _lineVbo); Del(DeleteVertexArrays, _lineVao);

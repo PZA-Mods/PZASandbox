@@ -3,7 +3,9 @@
 
 using System.Numerics;
 using Meitou.Data.Characters;
+using PZA.ActiveRagdoll.Meitou;
 using PZA.ActiveRagdoll.Meitou.Core;
+using PZA.Motion.Meitou;
 
 namespace PZA.Sandbox;
 
@@ -33,7 +35,12 @@ public sealed class Stage : IDisposable
     /// <summary>The lanes' word on what to show in this moment: a clip at a time, and the one it comes from.</summary>
     public void Drive(LayerDef? clip, float time, LayerDef? old, float oldTime, float mix, bool loops) => (Clip, ClipTime, _old, _oldTime, _mix, Loops, _driven) = (clip, time, old, oldTime, mix, loops, true);
 
+    /// <summary>Someone beside the fighters brings its own layers; null: the clip's.</summary>
+    public ActiveLayer[]? Own;
+
     /// <summary>Back to playing one clip by itself.</summary>
+    /// <summary>The layers of this moment, for writing them down.</summary>
+    public ActiveLayer[] LayersAt(float breath) => Fighter!.Layers(Clip, ClipTime, Loops, breath, _old, _oldTime, _mix);
     public void Release() { (_old, _mix, _driven) = (null, 1, false); if (ClipRef is { } c) SetClip(c); }
 
     /// <summary>The weapon's line in the world, as the body holds it now.</summary>
@@ -53,7 +60,9 @@ public sealed class Stage : IDisposable
     public float ClipTime;
     public bool Loops = true, ClipFrozen, WeaponDrawn = true;
     public Vector3 Position;
-    public float Yaw;
+    /// <summary>How bloody the fighter looks, 0..1.</summary>
+    public float Blood;
+    public float Yaw, Scale = 1;
     /// <summary>The last blow, for hitting again.</summary>
     public Blow? LastBlow { get; private set; }
     /// <summary>Knocked out and not told to get up yet.</summary>
@@ -115,7 +124,13 @@ public sealed class Stage : IDisposable
     public float GroundUnder(Vector3 p) => _world.TryGroundHeight(p.X, p.Z, p.Y + 30f, 4000f, out float y) ? y : float.NaN;
 
     /// <summary>What the ragdoll is doing, in words.</summary>
-    public string State => RagdollRig is not { } rig ? "Animation only" : rig.Mode switch
+    public string State => _own is not null ? (_waking ? "Getting up" : "Knocked out: Meitou's own ragdoll") : RagdollRig is not { } rig ? Placed switch
+    {
+        (true, true) => "Feet placed, leaning " + LeanWords,
+        (true, false) => "Feet placed on the ground",
+        (false, true) => "Leaning " + LeanWords,
+        _ => "Animation only",
+    } : rig.Mode switch
     {
         ActiveRagdollMode.GuidedCollapse => "Knocked out",
         ActiveRagdollMode.BalanceLoss => "Losing balance",
@@ -145,6 +160,7 @@ public sealed class Stage : IDisposable
         PartWorld = new Matrix4x4[fighter.Parts.Count];
         _attach = new Matrix4x4[fighter.Parts.Count];
         (_pose, _before, _shown) = (new BonePose(n), new BonePose(n), new BonePose(n));
+        _soles = null;
         NewCloth();
         (_old, _mix) = (null, 1);
         if (ClipRef is { } c && !SetClip(c, true)) Clip = null;
@@ -176,27 +192,32 @@ public sealed class Stage : IDisposable
 
     public void Reset()
     {
+        EndOwn();
         _driver.ClearRigs();
         _blows.Clear();
-        (_hasPose, _hadPose, Down, _pending) = (false, false, false, 0);
+        (_hasPose, _hadPose, Down, _pending, _landed) = (false, false, false, 0, null);
+        Ungrounded();
     }
 
     public void Hit(Blow blow)
     {
+        if (_own is not null) return;   // Meitou's ragdoll has the body: the game's hits on someone down are not shown here
         if (blow.Direction.LengthSquared() < 1e-6f || !float.IsFinite(blow.Direction.LengthSquared()) || _blows.Count >= 16) return;
         LastBlow = blow with { Direction = Vector3.Normalize(blow.Direction) };
         _blows.Enqueue(LastBlow);
     }
 
     /// <summary>Knocks the fighter out as the game does: a blow, then the guided collapse.</summary>
-    public void KnockOut(Vector3 direction, float damage)
+    public void KnockOut(Vector3 direction, float damage, bool own = true)
     {
+        if (own && OwnRagdolls && !Down && StartOwn(direction, damage, null)) return;
         Hit(LastBlow is { } b ? b with { Damage = damage } : new Blow("Bip01 Spine2", direction, damage, false));
         Down = true;
     }
 
     public void GetUp()
     {
+        if (_own is { } own) { own.WakeUp(); _waking = true; return; }
         Down = false;
         if (RagdollRig is { Mode: ActiveRagdollMode.GuidedCollapse } rig) rig.ExitCollapse();
     }
@@ -208,13 +229,15 @@ public sealed class Stage : IDisposable
     public void Update(float dt)
     {
         if (Fighter is not { } f) return;
+        if (_own is not null) OwnStep(dt);
+        if (_rise > 0) _rise = MathF.Max(0, _rise - dt);
         if (!_driven && !ClipFrozen && Clip is { } c && c.Clip.Length > 0)
         {
             ClipTime += dt;
             if (ClipTime > c.Clip.Length) ClipTime = Loops ? ClipTime % c.Clip.Length : c.Clip.Length;
         }
 
-        Placement = CharacterRigs.Placement(f.Setup, Position, Yaw, 1);
+        Placement = CharacterRigs.Placement(f.Setup, Position, Yaw, Scale);
         _stance = !WeaponDrawn || f.Weapon is null ? WeaponStanceKind.Unarmed
             : f.Parts.Any(p => ReferenceEquals(p.WeaponRecord, f.Weapon) && p.Shown == WeaponShown.BackDrawn) ? WeaponStanceKind.TwoHanded : WeaponStanceKind.OneHanded;
 
@@ -225,12 +248,12 @@ public sealed class Stage : IDisposable
         {
             // The mod's physics moves in whole steps of 1/60 s. Each step is run here at its own moment, and the picture is blended between
             // the last two, so the body moves evenly at any frame rate and in slow motion (it shows at most 1/60 s behind).
-            _pending += Math.Min(dt, 0.1f);
+            if (_own is null) _pending += Math.Min(dt, 0.1f);
             while (_pending >= Tick)
             {
                 _pending -= Tick;
                 float back = ClipFrozen ? 0 : _pending;
-                s.PoseDerived(f.Setup.Shape, f.Layers(Clip, TimeBack(back), Loops, _breath - _pending, _old, _oldTime, _mix), overrides: null, pitch: (0f, 0f));
+                s.PoseDerived(f.Setup.Shape, Own ?? f.Layers(Clip, TimeBack(back), Loops, _breath - _pending, _old, _oldTime, _mix), overrides: null, pitch: (0f, 0f));
                 Matrix4x4.Decompose(Placement, out _, out var rootRot, out var rootPos);
                 _driver.SubmitMasterPose(Key, f.BoneMap, f.Rig.Parent, f.RestRotation, RestWithShape ? f.ShapedRestPosition : f.RestPosition, f.Rig.BoneCount, rootPos, rootRot, s.DerivedRotation, s.DerivedPosition);
                 _driver.RunFrame(Tick, world => BeforeStep(world, f));
@@ -240,10 +263,10 @@ public sealed class Stage : IDisposable
             }
             if (_hasPose) Between(_hadPose ? _before! : _pose!, _pose!, _pending / Tick, _shown!);
 
-            var layers = f.Layers(Clip, ClipTime, Loops, _breath, _old, _oldTime, _mix);
+            var layers = Own ?? f.Layers(Clip, ClipTime, Loops, _breath, _old, _oldTime, _mix);
             s.PoseDerived(f.Setup.Shape, layers, overrides: null, pitch: (0f, 0f));
             Array.Copy(s.DerivedPosition, ClipBonePosition, ClipBonePosition.Length);
-            s.PoseDerived(f.Setup.Shape, layers, overrides: _hasPose ? _shown : null, pitch: (0f, 0f));
+            s.PoseDerived(f.Setup.Shape, layers, overrides: _own is not null || _rise > 0 ? OwnShown() : _hasPose ? _shown : OnTheGround(f, layers, dt), pitch: (0f, 0f));
             s.WriteSkin(Skin);
             _gear?.Step(s, Placement, dt);
             for (int i = 0; i < f.Parts.Count; i++)
@@ -256,6 +279,230 @@ public sealed class Stage : IDisposable
                 PartWorld[i] = f.Parts[i].Bone < 0 ? Placement : _attach[i] * Placement;
         }
         finally { f.Rig.Return(s); }
+    }
+
+    // ---- Meitou's own ragdoll: what a knock-out is handed to in the game -----------------------------------------------------------------------
+
+    /// <summary>Knock-outs are Meitou's own ragdoll, as in the game; off: Active Ragdoll's guided collapse alone.</summary>
+    public static bool OwnRagdolls = true;
+    /// <summary>What else is underfoot beside the arena (a building's floor): from a point, no farther down than that.</summary>
+    public Func<Vector3, float, (float Y, Vector3 Normal)?>? Floor;
+    /// <summary>What Meitou's ragdoll bumps into beside the ground: the triangles between two corners (X and Z), three points each.</summary>
+    public Func<Vector3, Vector3, IEnumerable<Vector3>>? Solid;
+    /// <summary>How it moves by itself, units a second: a knock-out starts with it.</summary>
+    public Vector3 Motion;
+    /// <summary>It got up from Meitou's ragdoll, where that came to lie.</summary>
+    public Action? Stood;
+    /// <summary>Meitou's ragdoll has the body now.</summary>
+    public bool OwnHas => _own is not null;
+    public string OwnSays => _own is null ? "" : _waking ? "getting up" : _own.Says?.Split('\n')[0] ?? "starting";
+
+    OwnRagdoll? _own;
+    int[] _ownMap = [];
+    BonePose? _ownA, _ownB, _ownShown;
+    (Vector3 At, float Yaw) _ownWasAt, _ownAt;
+    bool _ownAny, _waking;
+    float _rise, _ownAge;
+    /// <summary>Getting up blends from the ragdoll to the clip over this long (Meitou's RagdollSystem.GetUpBlend).</summary>
+    const float Rise = 0.75f;
+
+    /// <summary>The ground under a point: the arena's, or a floor when one is nearer under it; NaN: none within reach.</summary>
+    public float Height(Vector3 p, float up = 6)
+    {
+        float y = _world.TryGroundHeight(p.X, p.Z, p.Y + up, 4000f, out float g) ? g : float.NaN;
+        return Floor?.Invoke(p with { Y = p.Y + up }, 80) is { } f && !(y > f.Y) ? f.Y : y;
+    }
+
+    /// <summary>Whether something solid is in the way of a step from a point.</summary>
+    public bool Blocked(Vector3 at, Vector3 way, float far)
+    {
+        foreach (float high in (ReadOnlySpan<float>)[4.5f, 11f])
+            if (_world.TryRaycast(at with { Y = at.Y + high }, way, far, out _, out var n) && MathF.Abs(n.Y) < 0.7f) return true;
+        return false;
+    }
+
+    static readonly int[] s_boxSides = [0, 1, 3, 0, 3, 2, 4, 6, 7, 4, 7, 5, 0, 4, 5, 0, 5, 1, 2, 3, 7, 2, 7, 6, 0, 2, 6, 0, 6, 4, 1, 5, 7, 1, 7, 3];
+    IEnumerable<Vector3> ArenaSolid(Vector3 lo, Vector3 hi)
+    {
+        // The blocks a studio ground is made of, with their upright sides: Meitou's ground alone is a grid of heights, 40 cm apart.
+        foreach (var b in Arena.Boxes)
+        {
+            if (b.Size.X > 1000 && b.Size.Z > 1000) continue;
+            Vector3 P(int k) => b.Centre + Vector3.Transform(new Vector3((k & 1) == 0 ? -b.Size.X : b.Size.X, (k & 2) == 0 ? -b.Size.Y : b.Size.Y, (k & 4) == 0 ? -b.Size.Z : b.Size.Z) / 2, b.Rot);
+            foreach (int k in s_boxSides) yield return P(k);
+        }
+        if (Arena is not { MeshVerts: { } v, MeshTris: { } t, Name: "wall" or "roof" }) yield break;
+        foreach (int i in t) yield return v[i];
+    }
+
+    /// <summary>Thrown off its feet, as PZA's WASD Control throws whoever walks off a ledge: Meitou's ragdoll, with its own motion and this push.</summary>
+    public bool Tumble(Vector3 push) => StartOwn(default, 0, push);
+    /// <summary>The ragdoll lies still.</summary>
+    public bool OwnAtRest => _own is { AtRest: true };
+
+    /// <summary>A touch-down at a velocity (a fall has Y below 0), graded by PZA's Motion as the game grades it; the tier's name.</summary>
+    public string Land(Vector3 velocity)
+    {
+        var plan = LandingRules.Plan(velocity, Scale);
+        if (!plan.Valid) return "Invalid";
+        if (plan.Tier == LandingTier.Knockdown) { Motion = velocity with { Y = 0 }; if (!Tumble(default)) KnockOut(velocity, 40, false); }
+        else if (plan.Tier != LandingTier.None) _landed = velocity;
+        return plan.Tier.ToString();
+    }
+    Vector3? _landed;
+
+    bool StartOwn(Vector3 direction, float damage, Vector3? push)
+    {
+        if (Fighter is not { Look: { Animal: null } look } f) return false;
+        try
+        {
+            var ground = new StageGround((x, z, near) => Height(new(x, near, z)) is var y && float.IsFinite(y) ? y : near - 3000, (lo, hi) => Solid?.Invoke(lo, hi) ?? ArenaSolid(lo, hi));
+            string record = (f.Spec.Outfit ?? _data.Outfits.Select(o => o.Record).First(r => r is not null))!.StringId;
+            var own = new OwnRagdoll(_data, look, record, ground, Position, Yaw);
+            if (push is { } thrown) own.Throw(Motion, thrown, null, 1e6f); else own.KnockOut(Motion, direction, damage, LastBlow?.Bone, 1e6f);
+            _driver.ClearRigs();
+            _blows.Clear();
+            (_hasPose, _hadPose, _pending) = (false, false, 0);
+            int n = f.Rig.BoneCount;
+            var plain = _data.Rigs.For(look)?.Rig.Skeleton.Bones;
+            _ownMap = plain is null ? [] : [.. plain.Select(b => f.BoneMap.TryGetValue(b.Name, out int h) ? h : -1)];
+            (_own, _ownA, _ownB, _ownShown) = (own, new BonePose(n), new BonePose(n), new BonePose(n));
+            (_ownAny, _waking, _rise, _ownAge, Down) = (false, false, 0, 0, true);
+            _ownWasAt = _ownAt = (Position, Yaw);
+            Ungrounded();
+            return true;
+        }
+        catch (Exception e) when (e is InvalidOperationException or KeyNotFoundException or ArgumentException or NullReferenceException or IOException) { OwnFault = e.Message; return false; }
+    }
+    /// <summary>Why Meitou's ragdoll did not start, when it did not.</summary>
+    public string? OwnFault { get; private set; }
+
+    void EndOwn()
+    {
+        _own?.Dispose();
+        (_own, _waking, _rise) = (null, false, 0);
+    }
+
+    void OwnStep(float dt)
+    {
+        var own = _own!;
+        _ownAge += dt;
+        own.Advance(dt, () =>
+        {
+            (_ownA, _ownB) = (_ownB, _ownA);
+            _ownWasAt = _ownAt;
+            _ownAt = (own.Position, own.Yaw);
+            if (own.Pose is { } p && p.Set.Length == _ownMap.Length)
+            {
+                // Meitou's pose is of the body's plain skeleton; the fighter's has the bones of what it wears as well.
+                void Take(BonePose to)
+                {
+                    Array.Clear(to.Set);
+                    for (int i = 0; i < _ownMap.Length; i++)
+                        if (_ownMap[i] is >= 0 and var h && p.Set[i]) (to.Set[h], to.Rotation[h], to.Position[h]) = (true, p.Rotation[i], p.Position[i]);
+                    to.Weight = 1;
+                }
+                Take(_ownB!);
+                if (!_ownAny) { _ownWasAt = _ownAt; Take(_ownA!); }
+                _ownAny = true;
+            }
+        });
+        if (_ownAny)
+        {
+            float t = own.Between;
+            Position = Vector3.Lerp(_ownWasAt.At, _ownAt.At, t);
+            Yaw = _ownWasAt.Yaw + MathF.IEEERemainder(_ownAt.Yaw - _ownWasAt.Yaw, MathF.Tau) * t;
+            Between(_ownA!, _ownB!, t, _ownShown!);
+        }
+        // Woken: Meitou stands it where the body lies, and the pose goes back to the clip.
+        if (_waking && !own.Whole || !_ownAny && _ownAge > 1.5f)
+        {
+            if (!_ownAny) OwnFault = $"Meitou made no ragdoll of this body (its pose has {own.Pose?.Set.Length.ToString() ?? "no"} bones, its plain skeleton {_ownMap.Length})";
+            (Position, Yaw) = (own.Position, own.Yaw);
+            if (Height(Position, 8) is var stands && float.IsFinite(stands)) Position = Position with { Y = stands };
+            bool had = _ownAny;
+            EndOwn();
+            (Down, _rise) = (false, had ? Rise : 0);
+            Ungrounded();
+            Stood?.Invoke();
+        }
+    }
+
+    /// <summary>The ragdoll's pose while it has the body, fading out after it got up.</summary>
+    BonePose? OwnShown()
+    {
+        if (_ownShown is not { } p || !_ownAny) return null;
+        if (_own is null) p.Weight = _rise / Rise * (_rise / Rise) * (3 - 2 * _rise / Rise);
+        return p;
+    }
+
+    // ---- Active Ragdoll's layers for whoever is in no hit reaction: feet on the ground it stands on, hips and lean in a turn ------------------
+
+    /// <summary>Foot placement and the lean into turns, as the mod does them in the game; off: the clip alone.</summary>
+    public static bool Grounded = true;
+    /// <summary>What the mod's layers changed in the last pose.</summary>
+    public (bool Feet, bool Turn) Placed { get; private set; }
+    /// <summary>How far the body leans into its turn and how far the hips trail, in degrees.</summary>
+    public (float Lean, float Hips) Turning => (_turnNow.LeanAngleRad * 180 / MathF.PI, _turnNow.HipLagRad * 180 / MathF.PI);
+    /// <summary>How far the mod moved the pelvis and each foot, in the game's units.</summary>
+    public (float Pelvis, float Left, float Right) Feet => (_feetNow.PelvisOffset, _feetNow.LeftFootTargetY, _feetNow.RightFootTargetY);
+    string LeanWords => $"{Turning.Lean:0} degrees into the turn";
+
+    FootIkState _feetState;
+    TurnHipState _turnState;
+    TickMotion _motion;
+    FootIkOutput _feetNow;
+    TurnHipOutput _turnNow;
+    long _tick;
+    float _tickTime;
+    BonePose? _placed;
+    (int Left, int Right)? _soles;
+
+    /// <summary>It was put somewhere else: nothing of that counts as movement.</summary>
+    public void Settle() => Ungrounded();
+
+    void Ungrounded() => (_feetState, _turnState, _motion, _feetNow, _turnNow, _tickTime, Placed) = (default, default, default, default, default, 0, default);
+
+    /// <summary>The pose the mod's own drivers make of these layers here, as its game side does for a character without a rig; null: the clip stays as it is.</summary>
+    BonePose? OnTheGround(Fighter f, ActiveLayer[] layers, float dt)
+    {
+        if (!Grounded || f.Look.Animal is not null || Down) { Ungrounded(); return null; }
+        _soles ??= f.BoneMap.TryGetValue("Bip01 L Foot", out int l) && f.BoneMap.TryGetValue("Bip01 R Foot", out int r) ? (l, r) : (-1, -1);
+        if (_soles is not ({ } left and >= 0, { } right)) return null;
+        if (dt > 0)
+        {
+            // How it moves, read 30 times a second as the game's own positions step.
+            for (_tickTime += dt; _tickTime >= TickMotion.TickSeconds; _tickTime -= TickMotion.TickSeconds) _motion.Update(++_tick, Position);
+            _turnNow = TurnHipRules.StepWith(ref _turnState, _motion.Acceleration, Yaw, dt);
+
+            // The ground under heel and toe of each foot, where the clip has them.
+            var ahead = new Vector3(MathF.Sin(Yaw), 0, MathF.Cos(Yaw));
+            (bool, float, Vector3) Under(int foot)
+            {
+                var at = Vector3.Transform(ClipBonePosition[foot], Placement);
+                const float Heel = -0.45f, Toe = 0.95f;
+                float from = Position.Y + 6.5f;
+                bool h = Surface(at.X + ahead.X * Heel, at.Z + ahead.Z * Heel, from, out float hy, out var hn);
+                bool t = Surface(at.X + ahead.X * Toe, at.Z + ahead.Z * Toe, from, out float ty, out var tn);
+                return FootIkRules.CombineHeelToe(h, hy, hn, t, ty, tn, ahead, Toe - Heel);
+            }
+            var (lh, ly, ln) = Under(left);
+            var (rh, ry, rn) = Under(right);
+            _feetNow = FootIkRules.Step(ref _feetState, Position.Y, Yaw, lh, ly, ln, rh, ry, rn, dt);
+        }
+        if (_placed?.Set.Length != f.Rig.BoneCount) _placed = new BonePose(f.Rig.BoneCount);
+        bool turn = _turnNow.Active && TurnHipDriver.ApplyOutput(_turnNow, f.Rig, f.Setup.Shape, layers, 0f, _placed, yieldLegIk: false);
+        bool feet = _feetNow.Active && FootIkDriver.ApplyOutput(0, _feetNow, f.Rig, f.Setup.Shape, layers, 0f, _placed, composeOnExisting: turn);
+        Placed = (feet, turn);
+        return feet || turn ? _placed : null;
+    }
+
+    /// <summary>The surface under a foot: the arena's, or a floor's when that is the higher one.</summary>
+    bool Surface(float x, float z, float from, out float y, out Vector3 normal)
+    {
+        bool any = _world.TryGroundSurface(x, z, from, 14f, out y, out normal);
+        if (Floor?.Invoke(new(x, from, z), 14f) is { } f && !(any && y > f.Y)) (any, y, normal) = (true, f.Y, f.Normal);
+        return any;
     }
 
     /// <summary>One step of the mod's physics.</summary>
@@ -284,17 +531,27 @@ public sealed class Stage : IDisposable
     void BeforeStep(ActiveRagdollWorld world, Fighter f)
     {
         foreach (var r in world.Rigs) r.Tuning = Tuning;
+        ActiveRagdollRig? Rig()
+        {
+            if (world.TryGetRig(Key, out var rig)) return rig;
+            _driver.Want(Key);
+            if (_driver.TryBuild(Key) is not { } build) return null;   // the pose comes next frame
+            build.RaceProfile = HumanoidRaceProfile.From(f.Look.Race.Name, f.Look.Female, 1f);
+            if (world.GetOrCreateRig(Key, Position, build) is not { } made) { _blows.Clear(); _landed = null; }
+            return world.TryGetRig(Key, out rig) ? rig : null;
+        }
+        if (_landed is { } fell)
+        {
+            if (Rig() is not { } lands) return;
+            lands.SetWeaponStance(_stance);
+            lands.Tuning = Tuning;
+            lands.ApplyLanding(LandingRules.Plan(fell, Scale));
+            _landed = null;
+        }
         int waiting = _blows.Count;
         for (int i = 0; i < waiting; i++)
         {
-            if (!world.TryGetRig(Key, out var rig))
-            {
-                _driver.Want(Key);
-                if (_driver.TryBuild(Key) is not { } build) return;   // the pose comes next frame
-                build.RaceProfile = HumanoidRaceProfile.From(f.Look.Race.Name, f.Look.Female, 1f);
-                if (world.GetOrCreateRig(Key, Position, build) is not { } made) { _blows.Clear(); return; }
-                rig = made;
-            }
+            if (Rig() is not { } rig) return;
             rig.SetWeaponStance(_stance);
             rig.Tuning = Tuning;
             var b = _blows.Dequeue();
@@ -359,5 +616,5 @@ public sealed class Stage : IDisposable
         return t;
     }
 
-    public void Dispose() => _world.Dispose();
+    public void Dispose() { _own?.Dispose(); _world.Dispose(); }
 }

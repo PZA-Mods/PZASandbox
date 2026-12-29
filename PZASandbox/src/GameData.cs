@@ -159,6 +159,43 @@ public sealed class ClipLibrary : IDisposable
 
     public IReadOnlyList<string> Roots => _roots;
 
+    /// <summary>The folder with every animation sorted by mod (gather_animations.py): its clips come first, each under its mod.</summary>
+    const string Gathered = "PZA Animations";
+    /// <summary>A clip's name without the prefix the Motion Lab doubles on a clip that has it already.</summary>
+    static string Plain(string clip) => clip.StartsWith("pza_pza_", StringComparison.OrdinalIgnoreCase) ? clip[4..] : clip;
+    /// <summary>Copies the clips of the folder sorted by mod again whose mod has a changed file. Gives how many.</summary>
+    public static int Refresh()
+    {
+        int n = 0;
+        foreach (var root in DefaultRoots().Where(r => Path.GetFileName(r) == Gathered))
+        {
+            string list = Path.Combine(root, "sources.json");
+            if (!File.Exists(list)) continue;
+            try
+            {
+                foreach (var (copy, from) in System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(list)) ?? [])
+                {
+                    var (a, b) = (new FileInfo(from), new FileInfo(Path.Combine(root, copy)));
+                    if (!a.Exists || !b.Exists || a.Length == b.Length && a.LastWriteTimeUtc == b.LastWriteTimeUtc) continue;
+                    a.CopyTo(b.FullName, true);
+                    n++;
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { }   // a mod is being installed: next time
+        }
+        return n;
+    }
+
+    static bool InGathered(string file) => file.Contains($@"\{Gathered}\", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>What a clip file is from: the first folder under its root (past "_other bodies", the same moves for other bodies), or its own name.</summary>
+    static string SourceOf(string root, string file)
+    {
+        var parts = Path.GetRelativePath(root, file).Split('\\', '/');
+        int at = parts.Length > 2 && parts[0] == "_other bodies" ? 1 : 0;
+        return parts.Length > at + 1 ? parts[at] : Path.GetFileNameWithoutExtension(file);
+    }
+
     /// <summary>The export folders beside this program's workspace, found by walking up from it.</summary>
     public static IEnumerable<string> DefaultRoots()
     {
@@ -166,6 +203,7 @@ public sealed class ClipLibrary : IDisposable
         {
             var lab = Path.Combine(d.FullName, "PZAKenshiMotionLab", "out");
             if (!Directory.Exists(lab)) continue;
+            if (Path.Combine(d.FullName, Gathered) is var all && Directory.Exists(all)) yield return all;
             yield return lab;
             var pack = Path.Combine(d.FullName, "PZACombatAnims", "mod", "models");
             if (Directory.Exists(pack)) yield return pack;
@@ -188,14 +226,56 @@ public sealed class ClipLibrary : IDisposable
     /// <summary>All clips, newest file first; only files written since the last call are read again.</summary>
     public List<ClipRef> List()
     {
-        var files = _roots.SelectMany(r => Directory.EnumerateFiles(r, "*.skeleton", SearchOption.AllDirectories).Select(f => (Root: r, File: f, Time: File.GetLastWriteTimeUtc(f))))
+        var files = _roots.SelectMany(r => Directory.EnumerateFiles(r, "*.skeleton", SearchOption.AllDirectories).Where(f => !GameCopy(f)).Select(f => (Root: r, File: f, Time: File.GetLastWriteTimeUtc(f))))
             .OrderByDescending(f => f.Time).ToList();
         files.AsParallel().WithDegreeOfParallelism(4).ForAll(f =>
         {
             if (!_files.TryGetValue(f.File, out var known) || known.Written != f.Time) _files[f.File] = (f.Time, GameData.NamesIn(f.File));
         });
-        return [.. files.SelectMany(f => _files[f.File].Names.Select(n => new ClipRef(n, n, f.File, Path.GetRelativePath(f.Root, f.File) is var rest && rest.IndexOfAny(['\\', '/']) is > 0 and var cut ? rest[..cut] : Path.GetFileNameWithoutExtension(rest))))];
+        return [.. files.SelectMany(f => _files[f.File].Names.Select(n => new ClipRef(n, n, f.File, SourceOf(f.Root, f.File))))];
     }
+
+    static readonly string[] s_bodies = ["human_female", "human_male", "shek_female", "shek_male", "hive", "skeleton"];
+
+    /// <summary>The body a clip file was made for, by its folders or its name as MotionLab writes them; null: it does not say.</summary>
+    public static string? BodyOf(string file)
+    {
+        string name = Path.GetFileNameWithoutExtension(file);
+        if (s_bodies.FirstOrDefault(b => name.EndsWith("_" + b, StringComparison.OrdinalIgnoreCase)) is { } own) return own;
+        var folders = (Path.GetDirectoryName(file) ?? "").Split('\\', '/');
+        return s_bodies.FirstOrDefault(b => folders.Any(f => f.Equals(b, StringComparison.OrdinalIgnoreCase) || (b == "hive" && f.StartsWith("hive_", StringComparison.OrdinalIgnoreCase))));
+    }
+
+    /// <summary>A fighter's body by the names MotionLab gives them.</summary>
+    public static string BodyOf(Fighter f)
+    {
+        string mesh = Path.GetFileName(f.Look.BodyMesh), sex = f.Spec.Female ? "_female" : "_male";
+        bool Has(string s) => mesh.Contains(s, StringComparison.OrdinalIgnoreCase);
+        return Has("shek") ? "shek" + sex : Has("hive") ? "hive" : Has("skeleton") || Has("robot") || Has("skelly") ? "skeleton" : "human" + sex;
+    }
+
+    /// <summary>Every move once: this body's newest file of it, else the newest that names no body, else the newest of all.
+    /// <paramref name="all"/> is newest first and stays in that order, but the folder sorted by mod comes first, by mod and name, and hides the
+    /// Motion Lab's own files of the same moves; there a move two mods share shows in both.</summary>
+    public static List<ClipRef> Once(IReadOnlyList<ClipRef> all, string body)
+    {
+        var best = new Dictionary<string, (int Rank, int At)>(StringComparer.OrdinalIgnoreCase);
+        var sorted = all.Where(c => InGathered(c.File!)).Select(c => Plain(c.Name)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < all.Count; i++)
+        {
+            bool first = InGathered(all[i].File!);
+            if (!first && sorted.Contains(Plain(all[i].Name))) continue;
+            string key = first ? all[i].Source + "/" + all[i].Name : all[i].Name;
+            string? made = BodyOf(all[i].File!);
+            int rank = made == body ? 0 : made is null ? 1 : 2;
+            if (!best.TryGetValue(key, out var had) || rank < had.Rank) best[key] = (rank, i);
+        }
+        var list = best.Values.OrderBy(b => b.At).Select(b => all[b.At]).ToList();
+        return [.. list.Where(c => InGathered(c.File!)).OrderBy(c => c.Source.StartsWith("No mod", StringComparison.Ordinal)).ThenBy(c => c.Source).ThenBy(c => c.Name), .. list.Where(c => !InGathered(c.File!)).Select(c => sorted.Count > 0 && c.File!.Contains(@"\PZAKenshiMotionLab\out\", StringComparison.OrdinalIgnoreCase) ? c with { Source = "Raw MotionLab exports" } : c)];
+    }
+
+    /// <summary>Whether a file lies in a copy of the game's own data, as the Motion Lab's test runs leave behind.</summary>
+    static bool GameCopy(string file) => file.Contains(@"\mirror\data\", StringComparison.OrdinalIgnoreCase);
 
     public void Dispose() { foreach (var w in _watchers) w.Dispose(); }
 }

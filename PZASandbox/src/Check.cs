@@ -56,22 +56,26 @@ static partial class Check
         var fighter = Fighter.Build(data, new FighterSpec(human.Record!, false, null, 1, blade.Record));
         stage.SetFighter(fighter);
         stage.SetClip(new ClipRef("", fighter.Setup.Idle));
+        // Once by Meitou's own ragdoll, which moves the body down a slope or off the ledge, and once by Active Ragdoll's collapse alone.
+        foreach (bool own in new[] { true, false })
         for (int a = 0; a < 7; a++)
         {
+            Stage.OwnRagdolls = own;
             stage.SetArena(MainForm.MakeArena(a, data));
             Run(stage, 0.3f);
-            float stood = Height(stage, "Bip01 Head");
+            float stood = Height(stage, "Bip01 Head") - stage.Position.Y;
             stage.KnockOut(Vector3.UnitZ, 60);
             Run(stage, 3f);
-            float lay = Height(stage, "Bip01 Head");
+            float lay = Height(stage, "Bip01 Head") - stage.Position.Y;
+            bool handed = stage.OwnHas;
             var pelvis = Vector3.Transform(stage.BonePosition[fighter.BoneMap["Bip01 Pelvis"]], stage.Placement);
             float ground = stage.GroundUnder(pelvis);
             bool above = pelvis.Y > ground - 1f;
             stage.GetUp();
             Run(stage, 4f);
-            float up = Height(stage, "Bip01 Head");
-            That(Finite(stage) && lay < stood - 6 && above && MathF.Abs(up - stood) < 3,
-                $"{stage.Arena.Name}: head {stood / 10:0.00} m, down {lay / 10:0.00}, up again {up / 10:0.00}{(above ? "" : ", FELL THROUGH")}");
+            float up = Height(stage, "Bip01 Head") - stage.Position.Y;
+            That(Finite(stage) && handed == own && lay < stood - 6 && above && MathF.Abs(up - stood) < 3,
+                $"{stage.Arena.Name} ({(handed ? "Meitou's ragdoll" : "Active Ragdoll alone")}): head {stood / 10:0.00} m, down {lay / 10:0.00}, up again {up / 10:0.00}{(above ? "" : ", FELL THROUGH")}");
         }
 
         Console.WriteLine("Clips");
@@ -92,7 +96,10 @@ static partial class Check
         foreach (var r in ClipLibrary.DefaultRoots()) library.Add(r);
         if (library.Roots.Count > 0)
         {
-            var lab = library.List();
+            var files = library.List();
+            string body = ClipLibrary.BodyOf(stage.Fighter!);
+            var lab = ClipLibrary.Once(files, body);
+            That(lab.Count > 0 && lab.DistinctBy(c => (c.Source, c.Name.ToLowerInvariant())).Count() == lab.Count, $"every move of {files.Count} files is listed once a mod for {body}: {lab.Count}, {lab.Count(c => ClipLibrary.BodyOf(c.File!) == body)} of them made for it");
             int plays = 0;
             foreach (var c in lab.Take(40)) if (stage.SetClip(c)) { stage.Update(0); if (Finite(stage)) plays++; }
             That(plays > 0, $"{lab.Count} exported clips listed, {plays} of the newest {Math.Min(40, lab.Count)} play on this fighter");

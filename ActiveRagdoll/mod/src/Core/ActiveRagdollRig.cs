@@ -26,6 +26,8 @@ public enum ActiveRagdollMode
     BalanceLoss,
     /// <summary>0.10.0: orientation-aware pose-snapshot recovery from a fall or collapse back to the live animation without root/leg snapping.</summary>
     GettingUp,
+    /// <summary>0.15.0: another mod moves the character through the air and this body falls with it (see ActiveRagdollRig.Air.cs).</summary>
+    Airborne,
 }
 
 /// <summary>Tuning parameters for active ragdoll reactions.</summary>
@@ -53,6 +55,18 @@ public sealed class ActiveRagdollTuning
     public bool ArmBracing { get; set; } = true;
     /// <summary>0.11.0 (opt-in): use a loaded PZASMP01 policy at 30 Hz during BalanceLoss instead of the procedural fall/brace servos.</summary>
     public bool UseSmpPolicy { get; set; } = false;
+    /// <summary>0.12.0: head guard, curling up on the ground, dropping to the knees.</summary>
+    public bool SelfProtection { get; set; } = true;
+    /// <summary>0.13.0: a heavy hit knocks a worn-down character over (off here so a bare rig falls by its balance alone; the mod's setting is on).</summary>
+    public bool HeavyHitFalls { get; set; }
+    /// <summary>0.21.0: the game decides who is knocked over (real knockdowns); the picture shows those falls and starts none of its own from a hit.</summary>
+    public bool GameFalls { get; set; }
+    /// <summary>0.16.0: a fallen body rolls down a slope and walks back up.</summary>
+    public bool SlopeRolls { get; set; } = true;
+    /// <summary>0.16.0: a character pushed toward a drop teeters at the edge, and a fall there stays on the ledge.</summary>
+    public bool EdgeTeeter { get; set; } = true;
+    /// <summary>0.19.0: a fall against a low wall folds over it and pushes up off it.</summary>
+    public bool WallFalls { get; set; } = true;
 }
 
 /// <summary>One character's active ragdoll instance inside a shared <see cref="ActiveRagdollWorld"/>.</summary>
@@ -90,7 +104,7 @@ public sealed class RigBuild
                                                   && q.LengthSquared() > 1e-6f;
 }
 
-public sealed class ActiveRagdollRig : IDisposable
+public sealed partial class ActiveRagdollRig : IDisposable
 {
     sealed class SegmentRuntime
     {
@@ -102,6 +116,8 @@ public sealed class ActiveRagdollRig : IDisposable
         public TypedIndex Shape;
         public ConstraintHandle? BallSocket;
         public ConstraintHandle? SwingLimit;
+        /// <summary>A knee's stop and hinge: it bends backward only, not to the front or a side (0.22.2).</summary>
+        public ConstraintHandle? KneeStop, KneeHinge;
         public ConstraintHandle? TwistLimit;
         public ConstraintHandle? AngularServo;
         public float MuscleHealth = 1f; // 0 = limp, 1 = full base servo strength
@@ -115,6 +131,9 @@ public sealed class ActiveRagdollRig : IDisposable
         public Vector3 TargetModelPosition;
         /// <summary>The joint (bone origin) in model space the animation asks for now (debug ghost lines).</summary>
         public Vector3 TargetJointPosition;
+        /// <summary>0.11.0: the animation's own targets, before any reflex; every fixed step starts from these.</summary>
+        public Quaternion AnimRotation = Quaternion.Identity;
+        public Vector3 AnimPosition, AnimJoint;
         /// <summary>Bone frame to capsule frame: the capsule's Y axis runs along the bone, joint to joint.</summary>
         public Quaternion Cap = Quaternion.Identity;
         /// <summary>The capsule's size (Kenshi units).</summary>
@@ -216,7 +235,9 @@ public sealed class ActiveRagdollRig : IDisposable
     }
     /// <summary>Starts the event budget again (tests).</summary>
     public static void ResetLogBudget() => Interlocked.Exchange(ref s_events, 0);
-    string Id => $"character {CharacterKey & 0xFFFFFFFFL}";
+    string Id => $"character {NameOf(CharacterKey)}";
+    /// <summary>0.11.0: slot.generation, as in the game's own console (c:85.0). The log used to print the generation alone, so nearly everyone was "character 1".</summary>
+    public static string NameOf(long key) => $"c:{(key - 1) >> 32}.{(key - 1) & 0xFFFFFFFFL}";
 
     /// <summary>Why a stagger did not produce a step (frames, all rigs): [0] support still high, [1] cooling down, [2] three steps already, [3] leg missing, [4] capture point inside the feet, [5] no mass.</summary>
     public static readonly long[] StepSkips = new long[6];
@@ -290,6 +311,9 @@ public sealed class ActiveRagdollRig : IDisposable
     int _struckLeg = -1;         // 0.8.3: the leg a standing reaction's hit landed on (-1 none): written from the physics until the reaction fades
     public static long TotalLegHitsShown;
     float _stepT;                // seconds since the step began
+    float _hipShiftW;            // how much of the hips' own movement a standing reaction draws, eased (0.13.1)
+    /// <summary>The last pose written left the legs to the animation, except a stepping or struck one.</summary>
+    public bool LegsAnimated { get; private set; }
     float _stepW;                // IK weight: 1 while stepping, then eases back to the animation
     Vector3 _stepFrom, _stepTo;  // ankle, model space
     int _stepsInSequence;
@@ -351,13 +375,14 @@ public sealed class ActiveRagdollRig : IDisposable
 
     /// <summary>True when a standing hit reaction has fully recovered and faded out.</summary>
     public bool IsFinished => Mode == ActiveRagdollMode.StandingHitReaction
-                              && _reactionRemaining <= 0f
+                              && _reactionRemaining <= 0f && _holdRemaining <= 0f
                               && _blendWeight <= 0.005f;
 
     public ActiveRagdollRig(ActiveRagdollWorld world, long characterKey, RigBuild build)
     {
         _world = world;
         CharacterKey = characterKey;
+        RecallFight();
         _rigId = world.AllocateRigId();
         _rootWorldPos = build.RootWorldPos;
         _rootWorldRot = Quaternion.Normalize(build.RootWorldRot);
@@ -481,11 +506,13 @@ public sealed class ActiveRagdollRig : IDisposable
             tag.RigId = _rigId;
             tag.SegmentIndex = idx;
             tag.JoinedMask = 0;
+            tag.NoStatic = false; tag.Slick = false;   // the memory comes as it is
 
             _segments.Add(new SegmentRuntime
             {
                 Spec = scaledSpec, Index = idx, ParentIndex = parentIdx, SkeletonBoneHandle = h, Body = bodyHandle, Shape = shapeIndex,
                 TargetModelPosition = centreModel, TargetModelRotation = qModel, TargetJointPosition = jPose, Cap = cap,
+                AnimPosition = centreModel, AnimRotation = qModel, AnimJoint = jPose,
                 Radius = radius, Length = spanRest, EndHandle = endH,
                 BoneOriginInBody = Vector3.Transform(b.PosePos[h] - centreModel, Quaternion.Conjugate(qModel)),
             });
@@ -537,6 +564,24 @@ public sealed class ActiveRagdollRig : IDisposable
                 MaximumSwingAngle = child.Spec.MaxSwingRadians,
                 SpringSettings = limitSpring,
             });
+            // 0.22.2: the swing limit above holds how far a knee bends, not which way: in a landing or a fall it could fold forward, up to 110 degrees, and a
+            // knock-out from there sprang up to 1.7 m high (Meitou's knees have the limit). The shin stays behind the line of the thigh.
+            if (child.Spec.BoneName.EndsWith("Calf", StringComparison.Ordinal) && KneeBack(restDir[child.ParentIndex]) is { } behind)
+            {
+                Vector3 side = Vector3.Normalize(Vector3.Cross(behind, restDir[child.ParentIndex]));
+                child.KneeHinge = sim.Solver.Add(parent.Body, child.Body, new SwingLimit
+                {
+                    AxisLocalA = Vector3.Transform(side, Quaternion.Conjugate(restOrient[child.ParentIndex])), AxisLocalB = Vector3.Transform(side, Quaternion.Conjugate(restOrient[i])),
+                    MaximumSwingAngle = KneeSideways,
+                    SpringSettings = limitSpring,
+                });
+                child.KneeStop = sim.Solver.Add(parent.Body, child.Body, new SwingLimit
+                {
+                    AxisLocalA = Vector3.Transform(behind, Quaternion.Conjugate(restOrient[child.ParentIndex])), AxisLocalB = axisB,
+                    MaximumSwingAngle = MathF.PI * 0.5f + KneeStraight,
+                    SpringSettings = limitSpring,
+                });
+            }
             child.TwistLimit = sim.Solver.Add(parent.Body, child.Body, new TwistLimit
             {
                 LocalBasisA = basisA, LocalBasisB = basisB,
@@ -593,6 +638,42 @@ public sealed class ActiveRagdollRig : IDisposable
             _rootBoneRot = b.PoseRot[_rootBoneHandle];
             _animRootPos = b.PosePos[_rootBoneHandle];
             _rootBoneOffsetToPelvis = b.PosePos[_rootBoneHandle] - (b.PosePos[_segments[_pelvisSegment].SkeletonBoneHandle]);
+        }
+        FindSoles(b);
+    }
+
+    /// <summary>How far a knee may be drawn past straight (radians).</summary>
+    const float KneeStraight = 0.06f;
+    /// <summary>How far a knee gives to a side or turns (radians).</summary>
+    const float KneeSideways = 0.25f;
+    /// <summary>Straight back from a thigh that points along <paramref name="thigh"/> in the rest pose (the character faces +Z).</summary>
+    static Vector3? KneeBack(Vector3 thigh)
+    {
+        Vector3 back = -Vector3.UnitZ + thigh * thigh.Z;
+        return back.LengthSquared() > 0.1f ? Vector3.Normalize(back) : null;
+    }
+
+    /// <summary>
+    /// 0.22.2: a landing's dip lowers the whole target pose and folds the legs under it, knees forward, the feet where they are. (Before, only the hips were
+    /// pressed down on straight legs: the knees gave way to whichever side.)
+    /// </summary>
+    void FoldForLanding()
+    {
+        float dip = LandingDip;
+        if (dip <= 0.001f || _pelvisSegment < 0) return;
+        FindLegs();
+        Span<Vector3> ankle = stackalloc Vector3[2];
+        for (int s = 0; s < 2; s++) if (LegOk(s)) ankle[s] = _segments[_legs[s].Foot].TargetJointPosition;
+        foreach (var seg in _segments) { seg.TargetModelPosition.Y -= dip; seg.TargetJointPosition.Y -= dip; }
+        for (int s = 0; s < 2; s++)
+        {
+            if (!LegOk(s)) continue;
+            var l = _legs[s];
+            float thigh = _segments[l.Thigh].MuscleHealth, calf = _segments[l.Calf].MuscleHealth;
+            Quaternion sole = _segments[l.Foot].TargetModelRotation;
+            Reach(l, ankle[s], 1f, new Vector3(s == 0 ? 0.4f : -0.4f, 0f, 3f));
+            TurnBranch(l.Foot, Quaternion.Normalize(sole * Quaternion.Conjugate(_segments[l.Foot].TargetModelRotation)));   // the sole stays flat
+            (_segments[l.Thigh].MuscleHealth, _segments[l.Calf].MuscleHealth) = (thigh, calf);   // as soft as the landing made them
         }
     }
 
@@ -699,6 +780,8 @@ public sealed class ActiveRagdollRig : IDisposable
         ReadOnlySpan<Quaternion> modelRotations = default, ReadOnlySpan<Vector3> modelPositions = default)
     {
         if (_disposed || !RigBuild.Finite(rootWorldPos) || !RigBuild.Finite(rootWorldRot)) return;
+        if (Airborne || _airCarry > 0f || _airLastMove && _airDrop > 0f) CarryAirborne(rootWorldPos);
+        _airLastMove = false;
         _rootWorldPos = rootWorldPos;
         _rootWorldRot = Quaternion.Normalize(rootWorldRot);
 
@@ -721,7 +804,9 @@ public sealed class ActiveRagdollRig : IDisposable
                 { seg.TargetJointPosition = modelPositions[hr]; end = modelPositions[hl]; }
             }
             seg.TargetModelPosition = (seg.TargetJointPosition + end) * 0.5f;
+            seg.AnimRotation = seg.TargetModelRotation; seg.AnimPosition = seg.TargetModelPosition; seg.AnimJoint = seg.TargetJointPosition;
         }
+        NoteJoints(modelRotations, modelPositions);
         if (_rootBoneHandle >= 0 && _rootBoneHandle < modelRotations.Length && _rootBoneHandle < modelPositions.Length
             && RigBuild.Finite(modelRotations[_rootBoneHandle]))
         {
@@ -739,16 +824,26 @@ public sealed class ActiveRagdollRig : IDisposable
     /// Applies a directional combat hit impulse to the struck bone, weakening local muscle servos
     /// so the struck region whips naturally along <paramref name="travelDirection"/> and recovers smoothly.
     /// </summary>
-    public void ApplyHitImpulse(string boneName, Vector3 travelDirection, float totalDamage, float durationSeconds = 0.65f, bool projectile = false)
+    public void ApplyHitImpulse(string boneName, Vector3 travelDirection, float totalDamage, float durationSeconds = 0.65f, bool projectile = false, bool held = false, float stagger = -1f, bool knockdown = false)
     {
         if (!_world.EnterMutation()) return;
-        try { ApplyHitImpulseCore(boneName, travelDirection, totalDamage, durationSeconds, projectile); }
+        try { ApplyHitImpulseCore(boneName, travelDirection, held ? totalDamage * HeldShare : totalDamage, durationSeconds, projectile, held && !knockdown, stagger, knockdown); }
         finally { _world.ExitMutation(); }
     }
 
-    void ApplyHitImpulseCore(string boneName, Vector3 travelDirection, float totalDamage, float durationSeconds, bool projectile)
+    /// <summary>0.20.0: a hit the character stood (a mod kept it from staggering) shows with this share of its force, and never as a fall, a kneel or
+    /// a teeter; the struck part keeps most of its muscle and hold.</summary>
+    const float HeldShare = 0.55f, HeldMuscle = 0.3f, HeldPin = 0.1f;
+    /// <summary>Hits shown as stood, all rigs; read by the 5 s log line.</summary>
+    public static long TotalHeldHits;
+    /// <summary>A step takes longer in a heavy suit.</summary>
+    float StepTime => StepSeconds * (1f + HumanoidRaceProfile.SuitStepTime * RaceProfile.Suit);
+
+    void ApplyHitImpulseCore(string boneName, Vector3 travelDirection, float totalDamage, float durationSeconds, bool projectile, bool held, float stagger, bool knockdown)
     {
         if (_segments.Count == 0) return;
+        held &= Mode == ActiveRagdollMode.StandingHitReaction;
+        if (held) TotalHeldHits++;
 
         Vector3 dir = travelDirection.LengthSquared() > 1e-4f
             ? Vector3.Normalize(travelDirection)
@@ -778,8 +873,8 @@ public sealed class ActiveRagdollRig : IDisposable
                 // The leg hangs between the held pelvis and the planted foot: loosen the knee too, so the leg gives at the knee instead of the
                 // struck body pressing against its neighbours' pins.
                 var calf = _segments[_legs[side].Calf];
-                calf.Pin = MathF.Min(calf.Pin, LegHitCalfPin);
-                calf.MuscleHealth = MathF.Min(calf.MuscleHealth, LegHitCalfMuscle);
+                calf.Pin = MathF.Min(calf.Pin, held ? MathF.Max(0.5f, LegHitCalfPin) : LegHitCalfPin);
+                calf.MuscleHealth = MathF.Min(calf.MuscleHealth, held ? MathF.Max(HeldMuscle, LegHitCalfMuscle) : LegHitCalfMuscle);
                 if (struckIdx != _legs[side].Calf)
                     sim.Bodies.GetBodyReference(calf.Body).ApplyLinearImpulse(dir * (magnitude * calf.Spec.MassKg * 0.16f * LegHitCalfShare));
                 break;
@@ -799,49 +894,79 @@ public sealed class ActiveRagdollRig : IDisposable
             struckRef.ApplyAngularImpulse(Vector3.Normalize(whipAxis) * (magnitude * 0.45f));
 
         // Weaken muscle servos around the impact (struck bone drops sharpest, neighbours partially).
-        struck.MuscleHealth = MathF.Min(struck.MuscleHealth, 0.12f);
+        struck.MuscleHealth = MathF.Min(struck.MuscleHealth, held ? HeldMuscle : 0.12f);
         // The pins let go where the blow lands: the struck body fully, its neighbours partly, the head a little (PuppetMaster's unpinning).
         if (struck.Pin > 0.05f) { PinReleases++; TotalPinReleases++; }
-        struck.Pin = 0f;
+        struck.Pin = held ? MathF.Min(struck.Pin, HeldPin) : 0f;
         foreach (var other in _segments)
-            if (other.ParentIndex == struck.Index || other.Index == struck.ParentIndex) other.Pin = MathF.Min(other.Pin, 0.35f);
+            if (other.ParentIndex == struck.Index || other.Index == struck.ParentIndex) other.Pin = MathF.Min(other.Pin, held ? 0.5f : 0.35f);
         if (struck.ParentIndex >= 0)
         {
             var parent = _segments[struck.ParentIndex];
-            parent.MuscleHealth = MathF.Min(parent.MuscleHealth, 0.35f);
+            parent.MuscleHealth = MathF.Min(parent.MuscleHealth, held ? 0.75f : 0.35f);
             sim.Bodies.GetBodyReference(parent.Body).ApplyLinearImpulse(dir * (magnitude * parent.Spec.MassKg * invMassScale * 0.06f));
         }
         // Head always lags/whips slightly on upper-body hits.
         if (_byName.TryGetValue("Bip01 Head", out int headIdx) && headIdx != struckIdx)
-            _segments[headIdx].MuscleHealth = MathF.Min(_segments[headIdx].MuscleHealth, 0.30f);
+            _segments[headIdx].MuscleHealth = MathF.Min(_segments[headIdx].MuscleHealth, held ? 0.6f : 0.30f);
 
         _reactionRemaining = MathF.Max(_reactionRemaining, MathF.Max(0.25f, durationSeconds));
         _blendWeight = MathF.Max(_blendWeight, 0.35f);
+        if (stagger >= 0f) _holdKnown = true;
+        if (stagger > 0f) _gameHeld = true;
+        if (knockdown && stagger > 0f && Mode is ActiveRagdollMode.StandingHitReaction or ActiveRagdollMode.GettingUp or ActiveRagdollMode.BalanceLoss && !Airborne)
+        {
+            HeldFall(boneName, totalDamage, dir, stagger, byRule: true);
+            return;
+        }
         if (Mode == ActiveRagdollMode.GettingUp)
         {
             float u = GetUpProgress;
             // 0.12.0: vulnerable during roll/push-up (Stage 1-2: >=18 dmg knocks right back down; Stage 3: >=32 dmg knocks back down).
-            if ((u <= 0.55f && totalDamage >= 18f) || (u <= 0.85f && totalDamage >= 32f))
+            // 0.11.0: once per fall. The game has this character on its feet and fighting all along, so a second, third, fourth knock-back
+            // (seen in play) only kept the drawn body on the floor.
+            bool hard = (u <= 0.55f && totalDamage >= 18f) || (u <= 0.85f && totalDamage >= 32f);
+            if (hard && _getUpKnockbacks < MaxGetUpKnockbacks)
             {
+                _getUpKnockbacks++;
                 TotalGetUpInterrupts++;
-                EnterBalanceLoss();
+                Ev($"{Id} hit on '{boneName}', damage {totalDamage:0.0}: knocked back down at {u * 100f:0}% of the get-up ({_getUpKnockbacks} of {MaxGetUpKnockbacks} this fall)");
+                EnterBalanceLoss(knockedBack: true);
                 return;
             }
-            Mode = ActiveRagdollMode.StandingHitReaction;
-            _fullBodyWeight = 0f;
-            _timeInState = 0f;
-            _supportScale = Math.Clamp(0.45f + 0.55f * u, 0.35f, 1f);
+            // Any other hit: the rise goes on. (Leaving it for the standing pose half way up drew the body upright in one frame.)
+            TotalGetUpHitsRidden++;
+            Ev($"{Id} hit on '{boneName}', damage {totalDamage:0.0}: keeps getting up ({u * 100f:0}%)");
+            return;
+        }
+        if (held)
+        {
+            Ev($"{Id} hit on '{boneName}' stood: shown with the force of damage {totalDamage:0.0}");
+            return;
         }
         if (Mode == ActiveRagdollMode.StandingHitReaction && float.IsFinite(totalDamage))
         {
             _load = MathF.Min(3f, _load + (Math.Clamp(totalDamage, 0f, 150f) / 100f) / MathF.Max(0.5f, RaceProfile.BalanceThresholdScale));
+            if (Kneeling && totalDamage >= KneelToppleDamage && !Tuning.GameFalls)
+            {
+                TotalKneelsToppled++;
+                Ev($"{Id} hit on '{boneName}', damage {totalDamage:0.0}: toppled off its knees");
+                EnterBalanceLoss();
+                return;
+            }
             TriggerWoundReaction(boneName, totalDamage);
+            var where = ClassifyWound(boneName);
+            NoteHeadPressure(where, totalDamage);
+            if (TryKnockOver(boneName, totalDamage, dir, stagger)) return;
+            TryKneel(where, totalDamage, stagger);
+            TryTeeter(dir, totalDamage);
         }
         else if (Mode is ActiveRagdollMode.GuidedCollapse or ActiveRagdollMode.BalanceLoss && _timeInState > 0.30f && totalDamage >= 8f)
         {
             _writheKind = ClassifyWound(boneName);
             _writheT = 0f;
             _writheDuration = Math.Clamp(0.45f + totalDamage * 0.005f, 0.45f, 0.75f);
+            if (Mode == ActiveRagdollMode.BalanceLoss) _curlWanted = true;   // 0.12.0: awake and hit on the ground: curl up
             TotalGroundWrithes++;
             Ev($"{Id} ground writhe ({_writheKind}, dmg {totalDamage:0.0})");
         }
@@ -936,14 +1061,6 @@ public sealed class ActiveRagdollRig : IDisposable
     /// <summary>The run-out's push: a share of the ground speed given to the torso (world units/s per unit/s), and a brace's.</summary>
     public static float LandRunShare = 1.0f, LandBraceShare = 0.6f;
 
-    /// <summary>Only the feet keep their animated pins through a dip (the knee folds forward between the lowered pelvis and the planted foot).</summary>
-    bool IsFootOrShin(int i)
-    {
-        for (int side = 0; side < 2; side++)
-            if (LegOk(side) && i == _legs[side].Foot) return true;
-        return false;
-    }
-
     /// <summary>A landing's dip is under way (the legs and the root are written from the physics meanwhile).</summary>
     public bool Landing => _landT >= 0f;
     /// <summary>The pelvis dip now (world units), for the support target and the debug view.</summary>
@@ -966,6 +1083,7 @@ public sealed class ActiveRagdollRig : IDisposable
     bool ApplyLandingCore(LandingPlan plan)
     {
         if (_segments.Count == 0 || !plan.Valid || plan.Tier is LandingTier.None or LandingTier.Knockdown) return false;
+        if (Airborne) LandFromAir();
         if (Mode != ActiveRagdollMode.StandingHitReaction)
         {
             LandingsBusy++;
@@ -1053,10 +1171,15 @@ public sealed class ActiveRagdollRig : IDisposable
     void TriggerGuidedCollapseCore(Vector3? finalBlowDirection, float damage)
     {
         if (Mode == ActiveRagdollMode.GuidedCollapse) return;
-        bool alreadyFull = Mode is ActiveRagdollMode.BalanceLoss or ActiveRagdollMode.GettingUp || Landing;
+        bool alreadyFull = Mode is ActiveRagdollMode.BalanceLoss or ActiveRagdollMode.GettingUp or ActiveRagdollMode.Airborne || Landing || Kneeling;
+        if (Airborne) { LeaveAirWithSpeed(); PassThroughWalls(false); }
+        CatchUpBodies();
+        if (_rolling) EndRoll("knocked out");
         Mode = ActiveRagdollMode.GuidedCollapse;
+        if (Kneeling) EndKneel();
+        _guardUp = false; _guardT = 0f; _flinchT = 0f;
         _slopeStumble.Active = false;
-        _load = 0f; _supportScale = 1f; _excursionTime = 0f; _stepLeg = -1; _stepW = 0f; _struckLeg = -1; _seqActive = false;
+        _load = 0f; _supportScale = 1f; _excursionTime = 0f; _stepLeg = -1; _stepW = 0f; _hipShiftW = 0f; _struckLeg = -1; _seqActive = false;
         Ev($"{Id} guided collapse (knocked out), damage {damage:0.0}, steps in the stagger before it {_seqSteps}");
         _timeInState = 0f;
         // 0.10.0: smooth blend-in instead of snapping straight to 0.65 (lower body ramps over ~0.15 s if coming from upper-body-only).
@@ -1107,6 +1230,10 @@ public sealed class ActiveRagdollRig : IDisposable
 
     /// <summary>Keeps a standing rig from being pruned for <paramref name="seconds"/> without a hit (tests and tuning).</summary>
     public void KeepAlive(float seconds) { _reactionRemaining = MathF.Max(_reactionRemaining, seconds); _blendWeight = MathF.Max(_blendWeight, 0.35f); }
+
+    /// <summary>0.11.0: keeps a rig built ahead of a blow from being pruned until it comes.</summary>
+    public void HoldFor(float seconds) => _holdRemaining = MathF.Max(_holdRemaining, seconds);
+    float _holdRemaining;
 
     /// <summary>Seconds in the current mode.</summary>
     public float TimeInState => _timeInState;
@@ -1183,6 +1310,17 @@ public sealed class ActiveRagdollRig : IDisposable
     {
         _timeInState += dt;
         SecondsSinceHit += dt;
+        if (_holdRemaining > 0f) _holdRemaining -= dt;
+        if (_airCarry > 0f) _airCarry -= dt;
+        if (_airDrop > 0f) _airDrop -= dt;
+        if (_airGuard > 0f) { _airGuard -= dt; KeepAboveGround(); }
+        // 0.11.0: the reflexes turn the targets on every fixed step, and a frame can hold several (under 60 fps, or sped up). Without this each
+        // extra step turned them again from where the last one left them, so reactions grew with a lower frame rate.
+        for (int i = 0; i < _segments.Count; i++)
+        {
+            var seg = _segments[i];
+            seg.TargetModelRotation = seg.AnimRotation; seg.TargetModelPosition = seg.AnimPosition; seg.TargetJointPosition = seg.AnimJoint;
+        }
         if (_landT >= 0f)
         {
             _landT += dt;
@@ -1200,15 +1338,25 @@ public sealed class ActiveRagdollRig : IDisposable
             UpdateSlopeStumble(dt);
             if (Mode == ActiveRagdollMode.StandingHitReaction)
             {
-                UpdateStep(dt);
+                if (!Kneeling && !Teetering) UpdateStep(dt);
+                UpdateTeeter(dt);
+                float shiftGoal = MathF.Max(MathF.Max(_stepW, Teetering ? 1f : 0f), Math.Clamp(LegBuckleDip / 1.5f, 0f, 1f));
+                _hipShiftW += Math.Clamp(shiftGoal - _hipShiftW, -dt * 8f, dt * 8f);   // 0.13.1: the hips never jump over the foot in one frame
                 ApplyStepIk();
                 UpdateBalance(dt);
                 if (Mode == ActiveRagdollMode.StandingHitReaction)
                 {
+                    FoldForLanding();
+                    UpdateKneel(dt);
+                    ApplyKneel();
+                    UpdateFlinch(dt);
+                    ApplyFlinch();
+                    UpdateHeadGuard(dt);
                     UpdateWound(dt);
                     ApplyWoundIk();
                     ApplyStumbleWindmill(dt);
-                    ApplyHeadGazeReflex();
+                    if (!Kneeling && !_guardUp) ApplyHeadGazeReflex();
+                    ApplyHeadGuard();
                     UpdateStandingSupport();
                     UpdateMuscleRecovery(dt);
                     UpdateBlendWeightStanding(dt);
@@ -1235,22 +1383,33 @@ public sealed class ActiveRagdollRig : IDisposable
                         sim2.Bodies.GetBodyReference(_segments[i].Body).ApplyAngularImpulse(new Vector3(0f, _spinSign * 700f * dt * _segments[i].Spec.MassKg, 0f));
                 }
                 UpdateBrace(dt);
+                UpdateHang(dt);
+                UpdateCurl(dt);
                 UpdateGroundWrithe(dt);
+                UpdateRoll(dt);
             }
+            KeepOnGround(dt);
+            KeepAtWall();
             _blendWeight = MathF.Min(1f, _blendWeight + dt * 8.5f);       // ~0.12 s crisp blend-in
             _fullBodyWeight = MathF.Min(1f, _fullBodyWeight + dt * 10f);  // ~0.10 s lower-body & root entry
-            if (_timeInState >= MathF.Max(0.4f, Tuning.FallSeconds)) RecoverFromFall();
+            UpdateCarriedOff();
+            if (_timeInState >= GroundSeconds) RecoverFromFall();
         }
         else if (Mode == ActiveRagdollMode.GuidedCollapse)
         {
             UpdateGuidedCollapseServos();
             UpdateGroundWrithe(dt);
+            KeepAtWall();
             _blendWeight = MathF.Min(1f, _blendWeight + dt * 5.5f);
             _fullBodyWeight = MathF.Min(1f, _fullBodyWeight + dt * 6.5f);
         }
         else if (Mode == ActiveRagdollMode.GettingUp)
         {
             UpdateGettingUp(dt);
+        }
+        else if (Mode == ActiveRagdollMode.Airborne)
+        {
+            UpdateAir(dt);
         }
 
         // Update joint AngularServos toward the master animated relative orientations.
@@ -1293,15 +1452,12 @@ public sealed class ActiveRagdollRig : IDisposable
     {
         var sim = _world.Simulation;
         float recovery = 1f / MathF.Max(0.2f, Tuning.RecoverySeconds * 1.5f);   // the pull comes back a little after the muscles
-        float dip = LandingDip;
-        if (dip > 0f) FindLegs();
         for (int i = 0; i < _segments.Count; i++)
         {
             var seg = _segments[i];
             if (seg.Pin < 1f) seg.Pin = MathF.Min(1f, seg.Pin + dt * recovery);
             if (!seg.PinServo.HasValue) continue;
             Vector3 target = _rootWorldPos + Vector3.Transform(seg.TargetModelPosition, _rootWorldRot);
-            if (dip > 0f && !IsFootOrShin(i)) target.Y -= dip;   // 0.9.0: the landing dip carries the body down; the feet stay planted
             if (!RigBuild.Finite(target)) continue;
             sim.Solver.ApplyDescription(seg.PinServo.Value, new OneBodyLinearServo
             {
@@ -1315,6 +1471,7 @@ public sealed class ActiveRagdollRig : IDisposable
 
     internal void PostStep(float dt)
     {
+        if (_airDrop > 0f) KeepAboveGround();   // what is drawn, and what a knock-out starts from, is never in the ground
         // Collision-aware compliance: if a limb hits static geometry or another fighter hard, soften it slightly.
         for (int i = 1; i < _segments.Count; i++)
         {
@@ -1333,7 +1490,7 @@ public sealed class ActiveRagdollRig : IDisposable
         var pelvis = _segments[0];
         float buckleDip = LegBuckleDip;
         Vector3 targetWorldPos = _rootWorldPos + Vector3.Transform(pelvis.TargetModelPosition, _rootWorldRot);
-        targetWorldPos.Y -= LandingDip + buckleDip;   // 0.9.0 landing dip + 0.12.0 leg-buckle drop
+        targetWorldPos.Y -= buckleDip;   // 0.12.0 leg-buckle drop (a landing's dip is in the target pose already: FoldForLanding)
         Quaternion targetWorldRot = Quaternion.Normalize(_rootWorldRot * pelvis.TargetModelRotation);
         if (buckleDip > 0.05f && _legBuckleSide >= 0)
         {
@@ -1349,8 +1506,8 @@ public sealed class ActiveRagdollRig : IDisposable
             var pelvisPos = sim.Bodies.GetBodyReference(pelvis.Body).Pose.Position;
             float dx = pelvisPos.X - targetWorldPos.X, dz = pelvisPos.Z - targetWorldPos.Z;
             float horizDist = MathF.Sqrt(dx * dx + dz * dz);
-            float leashStart = TetherRadius * 0.75f;
-            float leashFrac = Math.Clamp((horizDist - leashStart) / MathF.Max(0.5f, TetherRadius - leashStart), 0f, 1f);
+            float leashStart = _leash * 0.75f;
+            float leashFrac = Math.Clamp((horizDist - leashStart) / MathF.Max(0.5f, _leash - leashStart), 0f, 1f);
             Vector3 horizTarget = new(targetWorldPos.X, pelvisPos.Y, targetWorldPos.Z);
             if (!RigBuild.Finite(horizTarget)) return;
 
@@ -1401,6 +1558,7 @@ public sealed class ActiveRagdollRig : IDisposable
     {
         if (_supportScale >= 0.999f && _stepW <= 0f) _stepsInSequence = 0;
         _lossCooldown = MathF.Max(0f, _lossCooldown - dt);
+        _knockCooldown = MathF.Max(0f, _knockCooldown - dt);
         _load = MathF.Max(0f, _load - dt * 0.55f);
         _supportScale = Math.Clamp(1.12f - _load, 0.15f, 1f);
         if (_supportScale < 0.999f) TotalStaggerFrames++;
@@ -1419,7 +1577,7 @@ public sealed class ActiveRagdollRig : IDisposable
                $"peak capture point beyond feet {_seqPeakBeyond:0.0} (steps from {StepNeed:0.0}), steps {_seqSteps}, stayed up");
         }
         float effectiveBalance = MathF.Max(1f, Tuning.BalanceThreshold * RaceProfile.BalanceThresholdScale);
-        bool beyond = !_slopeStumble.Active && _excursion > effectiveBalance && _supportScale < 0.9f && _lossCooldown <= 0f;
+        bool beyond = !_slopeStumble.Active && !Kneeling && !Teetering && _excursion > effectiveBalance && _supportScale < 0.9f && _lossCooldown <= 0f;
         _excursionTime = beyond ? _excursionTime + dt : 0f;
         if (_excursionTime >= LossDebounce) EnterBalanceLoss();
     }
@@ -1460,10 +1618,26 @@ public sealed class ActiveRagdollRig : IDisposable
         return MathF.Max(0f, MathF.Sqrt(dx * dx + dz * dz) - FootMargin);
     }
 
-    void EnterBalanceLoss()
+    /// <summary>0.11.0: how often one fall's get-up may be knocked back down, and the shorter time on the floor after that.</summary>
+    public const int MaxGetUpKnockbacks = 1;
+    const float KnockbackFallShare = 0.6f;
+    int _getUpKnockbacks;
+    float _fallShare = 1f;
+    /// <summary>0.11.0: hits a rising character took without being knocked down again, all rigs.</summary>
+    public static long TotalGetUpHitsRidden;
+
+    void EnterBalanceLoss(bool knockedBack = false)
     {
-        bool alreadyFull = Mode is ActiveRagdollMode.GuidedCollapse or ActiveRagdollMode.GettingUp || Landing;
+        if (!knockedBack) _getUpKnockbacks = 0;
+        _fallShare = knockedBack ? KnockbackFallShare : 1f;
+        bool alreadyFull = Mode is ActiveRagdollMode.GuidedCollapse or ActiveRagdollMode.GettingUp or ActiveRagdollMode.Airborne || Landing || Kneeling;
+        CatchUpBodies();
         Mode = ActiveRagdollMode.BalanceLoss;
+        if (Kneeling) EndKneel();
+        _guardUp = false; _guardT = 0f; _flinchT = 0f;
+        PlanCurl();
+        PlanGround();
+        PlanWall();
         _stepLeg = -1; _stepW = 0f; _struckLeg = -1;
         _braceT = 0f; _braceAbsorbT = 0f; _braceContact = false; _braceStarted = false; _braceHitWall = false; _braceTargetWorld = default; _wallSlumpT = 0f; _wallSlumpNormal = default;
         _timeInState = 0f;
@@ -1477,8 +1651,8 @@ public sealed class ActiveRagdollRig : IDisposable
         FallStyle = style; _fallPace = pace;
         TotalFallStyles[style]++;
         _spinSign = spinSign;
-        Ev($"{Id} LOST BALANCE: excursion {_excursion:0.0} > {Tuning.BalanceThreshold:0.0}, support {_supportScale:0.00}, load {_load:0.00}, style {FallStyleName(style)}, pace {pace:0.00}, steps taken in this stagger {_seqSteps}");
-        _seqActive = false; s_seqs++;
+        if (!knockedBack) Ev($"{Id} LOST BALANCE: excursion {_excursion:0.0} (falls by itself above {Tuning.BalanceThreshold:0.0}), support {_supportScale:0.00}, load {_load:0.00}, style {FallStyleName(style)}, pace {pace:0.00}, steps taken in this stagger {_seqSteps}");
+        _seqActive = false; s_seqs++; _teeterT = -1f;
     }
 
     void RecoverFromFall() => EnterGettingUp(fromCollapse: false);
@@ -1489,6 +1663,8 @@ public sealed class ActiveRagdollRig : IDisposable
     /// </summary>
     void EnterGettingUp(bool fromCollapse)
     {
+        if (_rolling) EndRoll("cut short");
+        _getUpLiftAt = 0f; _getUpLift[0] = _getUpLift[1] = _bodyLift = 0f;
         var sim = _world.Simulation;
         Quaternion invRootRot = Quaternion.Conjugate(_rootWorldRot);
         if (_snapBoneRot.Length != _segments.Count) _snapBoneRot = new Quaternion[_segments.Count];
@@ -1513,18 +1689,9 @@ public sealed class ActiveRagdollRig : IDisposable
 
         if (havePelvis)
         {
-            // Match the exact TetherRadius clamp that WriteToBonePose applied on the last BalanceLoss frame (0.000 unit pop).
-            if (!fromCollapse && _segments.Count > 0)
-            {
-                Vector3 home = _segments[_pelvisSegment >= 0 ? _pelvisSegment : 0].TargetJointPosition;
-                float ox = pelvisBoneModel.X - home.X, oz = pelvisBoneModel.Z - home.Z, d = MathF.Sqrt(ox * ox + oz * oz);
-                if (d > TetherRadius && RigBuild.Finite(home))
-                {
-                    float f = TetherRadius / d;
-                    pelvisBoneModel.X = home.X + ox * f; pelvisBoneModel.Z = home.Z + oz * f;
-                }
-            }
             Vector3 rp = pelvisBoneModel + _rootBoneOffsetToPelvis;
+            // The same leash that WriteToBonePose applied on the last BalanceLoss frame (0.000 unit pop).
+            if (!fromCollapse && RigBuild.Finite(_animRootPos)) rp = OnLeash(rp);
             _snapRootPos = RigBuild.Finite(rp) ? rp : _animRootPos;
         }
         else _snapRootPos = _animRootPos;
@@ -1551,19 +1718,79 @@ public sealed class ActiveRagdollRig : IDisposable
         _getUpGroundYModel = _snapRootPos.Y;
         if (GroundModel(_snapRootPos.X, _snapRootPos.Z, out float gModel))
             _getUpGroundYModel = MathF.Min(_snapRootPos.Y, gModel + 1.6f);
+        if (fromCollapse) _backLen = 0f; else PlanWalkBack();
+        _walkLead = _getUpRollSign >= 0f ? 0 : 1;
 
         Mode = ActiveRagdollMode.GettingUp;
         _timeInState = 0f;
         _getUpT = 0f;
+        _getUpAnimSeen = _getUpClipSeen = false;
         float baseDur = MathF.Max(0.35f, Tuning.GetUpSeconds);
         _getUpDuration = _getUpFaceUp ? baseDur * 1.18f : baseDur;
         _getUpFromCollapse = fromCollapse;
+        _getUpShown = false;
+        PlanWallGetUp(fromCollapse);
         _load = 0.25f;
         _lossCooldown = 1.0f;
         _blendWeight = MathF.Max(_blendWeight, 0.99f);
         _fullBodyWeight = 1f;
         CreatePelvisSupport();
         Ev($"{Id} getting up ({(_getUpFaceUp ? "face-up roll" : "face-down push-up")}, side {(_getUpRollSign > 0f ? "L" : "R")}, {(fromCollapse ? "from collapse" : FallStyleName(FallStyle))})");
+    }
+
+    // 0.13.3: the get-up blends turn the same way round from the first frame to the last. A plain Slerp picks the shorter way anew each frame,
+    // so where the two poses were about half a turn apart a leg flipped over to the other side in one frame (up to 89 cm).
+    Quaternion[] _getUpAnimPrev = [], _getUpClipPrev = [], _getUpTap = [];
+    static readonly (float At, float Weight)[] GetUpTaps = [(-0.03f, 0.8f), (0.03f, 0.8f), (-0.06f, 0.4f), (0.06f, 0.4f)];
+    const float GetUpTapSum = 1f + 2f * (0.8f + 0.4f);
+    bool _getUpAnimSeen, _getUpClipSeen;
+    float _getUpClipYaw;
+
+    /// <summary>The recorded get-up at <paramref name="rawU"/>, turned to face the way the body fell (the turn is gone at 90 %), signs kept.</summary>
+    bool SampleGetUpClip(PdClip clip, float rawU, out float rootY)
+    {
+        if (_clipSample is null || _clipSample.Length < clip.BoneCount) _clipSample = new Quaternion[clip.BoneCount];
+        if (!clip.Sample(rawU, _clipSample, out rootY)) return false;
+        // The recording is 1.7 to 3.9 s long and plays in well under one: averaged over a short stretch, its quickest steps do not whip.
+        if (_getUpTap.Length != clip.BoneCount) _getUpTap = new Quaternion[clip.BoneCount];
+        for (int t = 0; t < GetUpTaps.Length; t++)
+        {
+            clip.Sample(rawU + GetUpTaps[t].At, _getUpTap, out float y);
+            float w = GetUpTaps[t].Weight; rootY += y * w;
+            for (int i = 0; i < clip.BoneCount; i++) _clipSample[i] += _getUpTap[i] * (Quaternion.Dot(_clipSample[i], _getUpTap[i]) < 0f ? -w : w);
+        }
+        rootY /= GetUpTapSum;
+        for (int i = 0; i < clip.BoneCount; i++) _clipSample[i] = Quaternion.Normalize(_clipSample[i]);
+        if (_getUpClipPrev.Length != clip.BoneCount) { _getUpClipPrev = new Quaternion[clip.BoneCount]; _getUpClipSeen = false; }
+        if (!_getUpClipSeen)
+        {
+            _getUpClipYaw = 0f;
+            int p = _pelvisSegment;
+            if (p >= 0 && p < clip.BoneCount && p < _snapBoneRot.Length)
+            {
+                Quaternion d = _snapBoneRot[p] * Quaternion.Conjugate(_clipSample[p]);
+                float yaw = 2f * MathF.Atan2(d.Y, d.W);
+                if (float.IsFinite(yaw)) _getUpClipYaw = MathF.IEEERemainder(yaw, MathF.Tau);
+            }
+        }
+        var turn = Quaternion.CreateFromAxisAngle(Vector3.UnitY, _getUpClipYaw * (1f - SmoothStep(rawU / 0.9f)));
+        for (int i = 0; i < clip.BoneCount; i++)
+        {
+            Quaternion q = Quaternion.Normalize(turn * _clipSample[i]);
+            if (!RigBuild.Finite(q)) continue;
+            Quaternion near = _getUpClipSeen ? _getUpClipPrev[i] : i < _snapBoneRot.Length ? _snapBoneRot[i] : q;
+            _clipSample[i] = _getUpClipPrev[i] = Quaternion.Dot(near, q) < 0f ? -q : q;
+        }
+        _getUpClipSeen = true;
+        return true;
+    }
+
+    /// <summary>Slerp the way round the signs say, never swapped to the other way.</summary>
+    static Quaternion SlerpKept(Quaternion a, Quaternion b, float t)
+    {
+        float d = Math.Clamp(Quaternion.Dot(a, b), -1f, 1f), angle = MathF.Acos(d), sin = MathF.Sin(angle);
+        if (sin < 1e-3f) return d > 0f ? Quaternion.Normalize(a * (1f - t) + b * t) : Quaternion.Normalize(Quaternion.Slerp(a, b, t));
+        return Quaternion.Normalize(a * (MathF.Sin((1f - t) * angle) / sin) + b * (MathF.Sin(t * angle) / sin));
     }
 
     void UpdateGettingUp(float dt)
@@ -1577,18 +1804,27 @@ public sealed class ActiveRagdollRig : IDisposable
         var clip = ClipBank?.Get(_getUpFaceUp ? PdClipKind.RollRecovery : PdClipKind.ProneGetUp);
         bool haveClip = clip is not null && clip.BoneCount <= _segments.Count;
         float clipBell = haveClip ? MathF.Sin(MathF.PI * Math.Clamp((rawU - 0.06f) / 0.88f, 0f, 1f)) : 0f;
+        // The plain animation, before the recording is mixed into the bodies' targets below: the drawn pose blends it with the recording itself.
+        if (_getUpAnimPrev.Length != _segments.Count) { _getUpAnimPrev = new Quaternion[_segments.Count]; _getUpAnimSeen = false; }
+        for (int i = 0; i < _segments.Count; i++)
+        {
+            Quaternion a = Quaternion.Normalize(_segments[i].TargetModelRotation * Quaternion.Conjugate(_segments[i].Cap));
+            Quaternion near = _getUpAnimSeen ? _getUpAnimPrev[i] : i < _snapBoneRot.Length ? _snapBoneRot[i] : a;
+            if (RigBuild.Finite(a)) _getUpAnimPrev[i] = Quaternion.Dot(near, a) < 0f ? -a : a;
+            else if (!_getUpAnimSeen) _getUpAnimPrev[i] = near;
+        }
+        _getUpAnimSeen = true;
         if (haveClip && clipBell > 1e-3f)
         {
-            if (_clipSample is null || _clipSample.Length < clip!.BoneCount) _clipSample = new Quaternion[clip!.BoneCount];
-            if (clip!.Sample(rawU, _clipSample, out _))
+            if (SampleGetUpClip(clip!, rawU, out _))
             {
                 PdClipSamples++;
-                for (int i = 0; i < clip.BoneCount && i < _segments.Count; i++)
+                for (int i = 0; i < clip!.BoneCount && i < _segments.Count; i++)
                 {
                     var seg = _segments[i];
-                    Quaternion mocapTarget = Quaternion.Normalize(_clipSample[i] * seg.Cap);
+                    Quaternion mocapTarget = Quaternion.Normalize(_clipSample![i] * seg.Cap);
                     if (RigBuild.Finite(mocapTarget))
-                        seg.TargetModelRotation = Quaternion.Normalize(Quaternion.Slerp(seg.TargetModelRotation, mocapTarget, clipBell * 0.75f));
+                        seg.TargetModelRotation = SlerpKept(_getUpAnimPrev[i], _clipSample![i], clipBell * 0.75f) * seg.Cap;
                 }
             }
         }
@@ -1602,9 +1838,10 @@ public sealed class ActiveRagdollRig : IDisposable
         _blendWeight = 1f;
         _fullBodyWeight = 1f;
 
-        if (_getUpT >= _getUpDuration)
+        if (_getUpT >= _getUpDuration && WalkedBack(dt))
         {
             Mode = ActiveRagdollMode.StandingHitReaction;
+            _wall = default; _wallUp = false;
             _timeInState = 0f;
             _reactionRemaining = 0f;
             _blendWeight = 0f;   // at rawU == 1.0 the snapshot-blended pose equals the live animation (0 pop)
@@ -1739,7 +1976,7 @@ public sealed class ActiveRagdollRig : IDisposable
                     Ev($"{Id} brace: hand / forearm touched {(_braceHitWall ? "wall" : "ground")} after {_braceT:0.00} s");
                 }
             }
-        if (_braceHitWall && _wallSlumpT <= 0f && _braceT > 0.05f && AnyUpperBodyTouchedStatic())
+        if (_braceHitWall && !_wall.Found && _wallSlumpT <= 0f && _braceT > 0.05f && AnyUpperBodyTouchedStatic())
         {
             // Wall-slam slump: kill elastic bounce off the wall so the body slides/slumps down the wall face.
             _wallSlumpT = 0.001f;
@@ -1945,7 +2182,7 @@ public sealed class ActiveRagdollRig : IDisposable
         {
             _stepT += dt;
             TotalStepFrames++;
-            float dur = _slopeStumble.Active ? _slopeStepDuration : StepSeconds;
+            float dur = _slopeStumble.Active ? _slopeStepDuration : StepTime;
             if (_stepT >= dur) _stepW = MathF.Max(0f, 1f - (_stepT - dur) / StepSettleSeconds);
             if (_stepW <= 0f) { _stepLeg = -1; _stepCooldown = _slopeStumble.Active ? 0.03f : 0.08f; }
             else _reactionRemaining = MathF.Max(_reactionRemaining, 0.25f);   // keep the pose blended in while a foot is placed
@@ -1993,6 +2230,7 @@ public sealed class ActiveRagdollRig : IDisposable
         float len = MathF.Min(StepMax, od);
         _stepFrom = from;
         _stepTo = new Vector3(from.X + ox / od * len, from.Y, from.Z + oz / od * len);
+        if (!StepStaysOnLedge(from, ref _stepTo)) return;
         // Ground IK: the foot lands at the ankle height the ground there asks for (ground under the step's end minus ground under the foot now).
         if (GroundModel(from.X, from.Z, out float gFrom) && GroundModel(_stepTo.X, _stepTo.Z, out float gTo))
         {
@@ -2009,7 +2247,7 @@ public sealed class ActiveRagdollRig : IDisposable
         _segments[_legs[side].Thigh].MuscleHealth = MathF.Max(_segments[_legs[side].Thigh].MuscleHealth, 0.8f);
         _segments[_legs[side].Calf].MuscleHealth = MathF.Max(_segments[_legs[side].Calf].MuscleHealth, 0.8f);
         _segments[_legs[side].Foot].MuscleHealth = MathF.Max(_segments[_legs[side].Foot].MuscleHealth, 0.8f);
-        _reactionRemaining = MathF.Max(_reactionRemaining, StepSeconds + StepSettleSeconds);
+        _reactionRemaining = MathF.Max(_reactionRemaining, StepTime + StepSettleSeconds);
         TotalSteps++; _seqSteps++;
         Ev($"{Id} stumble step {_stepsInSequence}/{MaxStepsPerSequence}: {(side == 0 ? "left" : "right")} foot, capture point {beyond:0.0} beyond the feet, ankle ({_stepFrom.X:0.0}, {_stepFrom.Z:0.0}) -> ({_stepTo.X:0.0}, {_stepTo.Z:0.0}), height change {_stepTo.Y - _stepFrom.Y:0.0}, support {_supportScale:0.00}");
     }
@@ -2075,7 +2313,7 @@ public sealed class ActiveRagdollRig : IDisposable
         float l1 = Vector3.Distance(hip, knee0), l2 = Vector3.Distance(knee0, ankle0);
         if (l1 < 0.1f || l2 < 0.1f) return;
 
-        float u = Math.Clamp(_stepT / StepSeconds, 0f, 1f);
+        float u = Math.Clamp(_stepT / StepTime, 0f, 1f);
         float e = u * u * (3f - 2f * u);
         Vector3 planted = Vector3.Lerp(_stepFrom, _stepTo, e) + new Vector3(0f, StepLift * MathF.Sin(MathF.PI * u), 0f);
         Vector3 goal = Vector3.Lerp(ankle0, planted, Math.Clamp(_stepW, 0f, 1f));
@@ -2210,10 +2448,10 @@ public sealed class ActiveRagdollRig : IDisposable
     void ApplyStumbleWindmill(float dt)
     {
         float stagger = Math.Clamp((0.95f - _supportScale) / 0.55f, 0f, 1f);
-        float w = MathF.Max(stagger, _stepW);
+        float w = MathF.Max(MathF.Max(stagger, _stepW), TeeterWeight);
         if (w <= 0.05f) return;
 
-        _windmillPhase += dt * 7.5f;
+        _windmillPhase += dt * (Teetering ? 11f : 7.5f);
         // 0.12.0: when MotionLab vid_05 (pivot/strafe) PD clip is loaded, blend real athletic torso/pelvis/arm pivot targets during staggers.
         if (ClipBank?.Get(PdClipKind.PivotStrafe) is { } pivotClip && pivotClip.BoneCount <= _segments.Count)
         {
@@ -2268,6 +2506,16 @@ public sealed class ActiveRagdollRig : IDisposable
             }
 
             float sign = side == 0 ? 1f : -1f;
+            if (Teetering && windmillScale == 1f)
+            {
+                // 0.16.0: at an edge the free arms go out to the sides and circle, half a turn apart.
+                float turn = _windmillPhase + side * MathF.PI, tw = MathF.Min(1f, TeeterWeight * 1.25f);
+                Vector3 shoulder = _segments[arm.Thigh].TargetJointPosition;
+                Reach(arm, shoulder + new Vector3((side == 0 ? 1f : -1f) * 4.2f, 0.8f + 2.6f * MathF.Cos(turn), 0.4f + 2.6f * MathF.Sin(turn)), tw, new Vector3(0f, -1f, -2f));
+                Tone(arm.Thigh, 0.9f * tw, 0.6f * tw); Tone(arm.Calf, 0.9f * tw, 0.6f * tw);
+                continue;
+            }
+
             float swing = MathF.Sin(_windmillPhase + side * 2.1f);
             // Abduct outward around Z + slight forward/back counter-swing around X.
             float abduct = sign * (0.42f + 0.22f * swing) * w * windmillScale;
@@ -2464,8 +2712,16 @@ public sealed class ActiveRagdollRig : IDisposable
     /// </summary>
     public void WriteToBonePose(BonePose destination)
     {
+        WriteBones(destination);
+        _drawnRootShift = _rootBoneHandle >= 0 && _rootBoneHandle < destination.Set.Length && destination.Set[_rootBoneHandle]
+            ? destination.Position[_rootBoneHandle] - _animRootPos : default;
+    }
+
+    void WriteBones(BonePose destination)
+    {
         destination.Weight = Math.Clamp(_blendWeight, 0f, 1f);
         Array.Clear(destination.Set, 0, destination.Set.Length);
+        LegsAnimated = false;
 
         // 0.10.0: orientation-aware pose-snapshot procedural get-up (blends snapshot -> staged crouch/push-up -> live animation, zero teleport).
         if (Mode == ActiveRagdollMode.GettingUp)
@@ -2476,8 +2732,9 @@ public sealed class ActiveRagdollRig : IDisposable
 
         Quaternion invRootRot = Quaternion.Conjugate(_rootWorldRot);
         var sim = _world.Simulation;
-        bool upperOnly = Mode == ActiveRagdollMode.StandingHitReaction && !Landing;   // 0.9.0: a landing writes the legs and the root too
-        bool blendLowerEntry = (Mode is ActiveRagdollMode.BalanceLoss or ActiveRagdollMode.GuidedCollapse) && _fullBodyWeight < 0.999f;
+        bool upperOnly = Mode == ActiveRagdollMode.StandingHitReaction && !Landing && !Kneeling;   // 0.9.0: a landing writes the legs and the root too
+        LegsAnimated = upperOnly;
+        bool blendLowerEntry = (Mode is ActiveRagdollMode.BalanceLoss or ActiveRagdollMode.GuidedCollapse or ActiveRagdollMode.Airborne) && _fullBodyWeight < 0.999f;
         float fbW = Math.Clamp(_fullBodyWeight, 0f, 1f);
         Vector3 pelvisBoneModel = default;
         bool havePelvis = false;
@@ -2503,6 +2760,11 @@ public sealed class ActiveRagdollRig : IDisposable
                 Quaternion animRot = Quaternion.Normalize(seg.TargetModelRotation * Quaternion.Conjugate(seg.Cap));
                 if (RigBuild.Finite(animRot)) boneRot = Quaternion.Normalize(Quaternion.Slerp(animRot, boneRot, fbW));
             }
+            else if (Kneeling && !seg.Spec.UpperBody)
+            {
+                Quaternion goal = Quaternion.Normalize(seg.TargetModelRotation * Quaternion.Conjugate(seg.Cap));
+                if (RigBuild.Finite(goal)) boneRot = Quaternion.Normalize(Quaternion.Slerp(goal, boneRot, KneelDrawn));
+            }
             destination.Set[h] = true;
             destination.Rotation[h] = boneRot;
         }
@@ -2511,17 +2773,12 @@ public sealed class ActiveRagdollRig : IDisposable
         {
             Vector3 rootPos = pelvisBoneModel + _rootBoneOffsetToPelvis;
             // The visible body stays tethered to the real character: the root may stray horizontally only up to the tether radius.
-            if (Mode == ActiveRagdollMode.BalanceLoss && RigBuild.Finite(_animRootPos))
-            {
-                float ox = rootPos.X - _animRootPos.X, oz = rootPos.Z - _animRootPos.Z, d = MathF.Sqrt(ox * ox + oz * oz);
-                if (d > TetherRadius)
-                {
-                    float f = TetherRadius / d;
-                    rootPos.X = _animRootPos.X + ox * f; rootPos.Z = _animRootPos.Z + oz * f;
-                }
-            }
+            if (Mode == ActiveRagdollMode.BalanceLoss && RigBuild.Finite(_animRootPos)) rootPos = OnLeash(rootPos);
             if (blendLowerEntry && RigBuild.Finite(_animRootPos))
                 rootPos = Vector3.Lerp(_animRootPos, rootPos, fbW);
+            if (Kneeling && RigBuild.Finite(_animRootPos))
+                rootPos = Vector3.Lerp(_animRootPos + _kneelShift + (_kneelT < KneelDown ? _kneelFrom : default), rootPos, KneelDrawn);
+            if (_airDrop > 0f && RigBuild.Finite(rootPos)) rootPos.Y += DrawnLift(destination, rootPos);
             if (RigBuild.Finite(rootPos))
             {
                 destination.Set[_rootBoneHandle] = true;
@@ -2532,9 +2789,8 @@ public sealed class ActiveRagdollRig : IDisposable
         else if (upperOnly && havePelvis && _rootBoneHandle >= 0 && _rootBoneHandle < destination.Set.Length && RigBuild.Finite(_animRootPos))
         {
             // 0.12.0: during a stumble step or leg buckle, let the pelvis/hips visibly shift over the catching foot or dip under the buckled knee.
-            float buckleDip = LegBuckleDip;
-            float shiftW = MathF.Max(_stepW, Math.Clamp(buckleDip / 1.5f, 0f, 1f));
-            if (shiftW > 0.02f)
+            float shiftW = _hipShiftW * _hipShiftW * (3f - 2f * _hipShiftW);
+            if (shiftW > 0.001f)
             {
                 Vector3 physRoot = pelvisBoneModel + _rootBoneOffsetToPelvis;
                 Vector3 delta = physRoot - _animRootPos;
@@ -2562,6 +2818,7 @@ public sealed class ActiveRagdollRig : IDisposable
     void WriteGettingUpPose(BonePose destination)
     {
         float rawU = Math.Clamp(_getUpT / MathF.Max(0.1f, _getUpDuration), 0f, 1f);
+        if (_wallUp) { WriteWallGetUp(destination, rawU); return; }
         float u = SmoothStep(rawU);
 
         // Two-tier height curve: stays flat on ground during Stage 1 (0..0.26), rises smoothly to kneeling (~36%) in Stage 2,
@@ -2577,8 +2834,7 @@ public sealed class ActiveRagdollRig : IDisposable
         bool useClip = false;
         if (clip is not null && clip.BoneCount <= _segments.Count)
         {
-            if (_clipSample is null || _clipSample.Length < clip.BoneCount) _clipSample = new Quaternion[clip.BoneCount];
-            if (clip.Sample(rawU, _clipSample, out float clipRootY))
+            if (SampleGetUpClip(clip, rawU, out float clipRootY))
             {
                 clipBell = MathF.Sin(MathF.PI * Math.Clamp((rawU - 0.06f) / 0.88f, 0f, 1f));
                 useClip = clipBell > 1e-4f;
@@ -2600,9 +2856,10 @@ public sealed class ActiveRagdollRig : IDisposable
             int h = seg.SkeletonBoneHandle;
             if (h < 0 || h >= destination.Set.Length) continue;
 
-            Quaternion animRot = Quaternion.Normalize(seg.TargetModelRotation * Quaternion.Conjugate(seg.Cap));
+            Quaternion animRot = _getUpAnimSeen && i < _getUpAnimPrev.Length ? _getUpAnimPrev[i] : Quaternion.Normalize(seg.TargetModelRotation * Quaternion.Conjugate(seg.Cap));
             if (!RigBuild.Finite(animRot)) continue;
             Quaternion snapRot = i < _snapBoneRot.Length && RigBuild.Finite(_snapBoneRot[i]) ? _snapBoneRot[i] : animRot;
+            if (!_getUpAnimSeen && Quaternion.Dot(snapRot, animRot) < 0f) animRot = -animRot;
 
             // Staged timing: head & chest orient first, arms plant & push off, pelvis & legs roll/tuck then extend.
             float regionU = seg.Spec.Region switch
@@ -2615,12 +2872,12 @@ public sealed class ActiveRagdollRig : IDisposable
                 _ => SmoothStep((rawU - 0.20f) / 0.78f),
             };
 
-            Quaternion q = Quaternion.Normalize(Quaternion.Slerp(snapRot, animRot, regionU));
+            Quaternion q = SlerpKept(snapRot, animRot, regionU);
 
             if (useClip && i < _clipSample!.Length && RigBuild.Finite(_clipSample[i]))
             {
                 // Blend real human mocap prone get-up / roll recovery pose over the middle arc (0 at boundaries).
-                q = Quaternion.Normalize(Quaternion.Slerp(q, _clipSample[i], clipBell * 0.72f));
+                q = SlerpKept(q, _clipSample[i], clipBell * 0.72f);
             }
             else if (rollBell > 1e-4f || tuck > 1e-4f || pushOff > 1e-4f)
             {
@@ -2673,13 +2930,24 @@ public sealed class ActiveRagdollRig : IDisposable
 
         if (_rootBoneHandle >= 0 && _rootBoneHandle < destination.Set.Length && RigBuild.Finite(_snapRootPos) && RigBuild.Finite(_animRootPos))
         {
+            Vector3 to = _animRootPos;
+            bool walks = _backLen > 0f && _jointsSeen;
+            Span<Vector3> feet = stackalloc Vector3[2];
+            if (walks) { WalkFeet(feet, out float hips); to += BackOffset(_walkX) + new Vector3(0f, hips, 0f); }
             Vector3 rootPos = new(
-                _snapRootPos.X + (_animRootPos.X - _snapRootPos.X) * u,
-                _snapRootPos.Y + (_animRootPos.Y - _snapRootPos.Y) * uRise,
-                _snapRootPos.Z + (_animRootPos.Z - _snapRootPos.Z) * u);
+                _snapRootPos.X + (to.X - _snapRootPos.X) * u,
+                _snapRootPos.Y + (to.Y - _snapRootPos.Y) * uRise,
+                _snapRootPos.Z + (to.Z - _snapRootPos.Z) * u);
+            // 0.16.0: the way back goes up the hill as fast as it goes along it, and the rise is counted from the ground on the way.
+            if (Tuning.SlopeRolls && GroundUnder(_snapRootPos.X, _snapRootPos.Z, out float g0) && GroundUnder(to.X, to.Z, out float g1)) rootPos.Y += (g1 - g0) * (u - uRise);
             destination.Set[_rootBoneHandle] = true;
             destination.Rotation[_rootBoneHandle] = _rootBoneRot;
             destination.Position[_rootBoneHandle] = rootPos;
+            LiftGetUpFeet(destination, rawU);
+            LiftGetUpHands(destination, rawU);
+            PushOutOfWall(destination, rawU);
+            if (walks) WalkLegs(destination, rawU, feet);
+            NoteGetUpDrawn(destination);
         }
     }
 
@@ -2702,15 +2970,20 @@ public sealed class ActiveRagdollRig : IDisposable
                 _rootWorldPos + Vector3.Transform(seg.TargetModelPosition, _rootWorldRot));
         }
         string state = handedToMeitou ? "handed to Meitou's ragdoll"
+            : CurlWeight > 0.05f ? $"curled up on the ground ({CurlWeight * 100f:0}%)"
             : GroundWrithing ? $"ground writhe ({_writheKind})"
             : Mode == ActiveRagdollMode.GuidedCollapse ? "collapse"
             : Mode == ActiveRagdollMode.GettingUp ? $"getting up (S{GetUpStage} {(_getUpFaceUp ? "roll" : "push-up")}, {GetUpProgress * 100f:0}%)"
+            : Airborne ? $"falling through the air ({_airVel.Length() / 10f:0.0} m/s{(_airReady > 0.5f ? ", ground near" : "")})"
             : Bracing ? $"falling ({FallStyleName(FallStyle)}, arms bracing)"
             : Mode == ActiveRagdollMode.BalanceLoss ? $"falling ({FallStyleName(FallStyle)})"
             : Landing && _stepW <= 0.01f ? $"landing ({_land.Tier}, dip {LandingDip * 10f:0} cm)"
             : _stepW > 0.01f ? $"stumble step ({(_stepLeg == 0 ? "L" : "R")}, {_stepsInSequence}/{MaxStepsPerSequence})"
+            : Kneeling ? $"on {(_kneelLeg < 0 ? "its knees" : "one knee")} ({_kneelW * 100f:0}%)"
+            : HeadGuardWeight > 0.05f ? $"covering the head ({HeadGuardWeight * 100f:0}%)"
             : LegBuckleDip > 0.05f ? $"leg buckle ({(_legBuckleSide == 0 ? "L" : "R")}, dip {LegBuckleDip * 10f:0} cm)"
             : ActiveWound != WoundKind.None ? $"wound reaction ({ActiveWound})"
+            : FlinchWeight > 0.05f && SecondsSinceHit > 0.5f ? $"flinch ({FlinchWeight * 100f:0}%{(_flinchLow ? ", low" : "")})"
             : _supportScale < 0.9f && Reacting ? $"stagger (support {_supportScale:0.00}, off {_excursion:0.0})"
             : Reacting ? "hit reaction" : "tracking";
         return new RigDebugSnapshot(CharacterKey, _rootWorldPos, state, _blendWeight, bodies,
@@ -2725,10 +2998,29 @@ public sealed class ActiveRagdollRig : IDisposable
         finally { _world.ExitMutation(); }
     }
 
+    /// <summary>World position of the joint a segment hangs from (diagnostics and tests).</summary>
+    public bool TryGetJoint(string bone, out Vector3 world)
+    {
+        world = default;
+        if (_disposed || !_byName.TryGetValue(bone, out int i)) return false;
+        world = JointWorld(_segments[i]);
+        return true;
+    }
+
+    public bool TryGetVelocity(string bone, out Vector3 linear, out Vector3 angular)
+    {
+        linear = angular = default;
+        if (_disposed || !_byName.TryGetValue(bone, out int i)) return false;
+        var v = _world.Simulation.Bodies.GetBodyReference(_segments[i].Body).Velocity;
+        linear = v.Linear; angular = v.Angular;
+        return true;
+    }
+
     void DisposeCore()
     {
         if (_disposed) return;
         _disposed = true;
+        _world.Remember(CharacterKey, _wear, _headPressure, _kneelCooldown, _knockCooldown);
 
         var sim = _world.Simulation;
         RemovePelvisSupport();
@@ -2740,6 +3032,8 @@ public sealed class ActiveRagdollRig : IDisposable
             if (seg.AngularServo.HasValue) sim.Solver.Remove(seg.AngularServo.Value);
             if (seg.TwistLimit.HasValue) sim.Solver.Remove(seg.TwistLimit.Value);
             if (seg.SwingLimit.HasValue) sim.Solver.Remove(seg.SwingLimit.Value);
+            if (seg.KneeStop.HasValue) sim.Solver.Remove(seg.KneeStop.Value);
+            if (seg.KneeHinge.HasValue) sim.Solver.Remove(seg.KneeHinge.Value);
             if (seg.BallSocket.HasValue) sim.Solver.Remove(seg.BallSocket.Value);
         }
 

@@ -305,6 +305,8 @@ sealed class Lines<T> : Drawn where T : class
     /// <summary>With this every line has a switch, and a click turns it.</summary>
     public Func<T, bool>? IsOn;
     public Action<T>? Picked;
+    /// <summary>These are chosen beside the current one.</summary>
+    public Func<T, bool>? Also;
     public string Nothing = "Nothing found";
     /// <summary>Said in small letters at the end of each line.</summary>
     public Func<T, string>? Note;
@@ -400,7 +402,7 @@ sealed class Lines<T> : Drawn where T : class
         for (int i = Math.Max(0, _top / Line); i < _items.Count && i * Line - _top < Height; i++)
         {
             var r = new Rectangle(S(4), S(4) + i * Line - _top, right - S(4), Line);
-            bool on = IsOn is null && Equals(_items[i], Current);
+            bool on = IsOn is null && (Equals(_items[i], Current) || Also?.Invoke(_items[i]) is true);
             if (on || i == _over) Skin.Fill(g, Rectangle.Inflate(r, 0, -1), S(6), on ? Skin.Accent : Skin.Card);
             int end = IsOn is null ? 0 : S(40);
             // Clipped by hand: the text drawing does not know the clip.
@@ -506,6 +508,14 @@ sealed class SearchList<T> : Panel where T : class
 
     public void Search() => _search.Box.Focus();
 
+    /// <summary>One source alone; null: the list of sources.</summary>
+    public void ShowFrom(string? source)
+    {
+        if (source is null) { ShowSources(true); return; }
+        _from!.SetItems(_from.Items, source);
+        ShowSources(false);
+    }
+
     bool _choosing;
     void ShowSources(bool on)
     {
@@ -542,6 +552,8 @@ sealed class Chooser<T> : Drawn where T : class
     public Action? Instead;
     public IReadOnlyList<T> Items => _items;
     public void SetItems(IReadOnlyList<T> items, T? current) { (_items, Current) = (items, current); Invalidate(); }
+
+    public void OpenList() => OnClick(EventArgs.Empty);
 
     protected override void OnClick(EventArgs e)
     {

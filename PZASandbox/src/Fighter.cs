@@ -21,7 +21,8 @@ public struct Vertex
 }
 
 /// <summary>What the player asked to see.</summary>
-public sealed record FighterSpec(GameRecord Race, bool Female, GameRecord? Outfit, int Seed, GameRecord? Weapon, LeafChoice? Leaf = null)
+/// <param name="Race">Null: the race the outfit's owner has in the game.</param>
+public sealed record FighterSpec(GameRecord? Race, bool Female, GameRecord? Outfit, int Seed, GameRecord? Weapon, LeafChoice? Leaf = null)
 {
     /// <summary>Slot by slot what is worn instead of the outfit's own: a record's id, or empty for nothing.</summary>
     public IReadOnlyDictionary<string, string>? Gear { get; init; }
@@ -81,8 +82,10 @@ public sealed partial class Fighter
     public static Fighter Build(GameData data, FighterSpec spec)
     {
         // An outfit is worn by the race the player picked, whatever race the record rolls in the game.
-        var who = spec.Outfit ?? spec.Race;
-        var loadout = CharacterGenerator.Generate(data.Db, data.Install.Root, who, spec.Seed, spec.Female, null, [new GameReference(spec.Race.StringId, new ReferenceValues(100, 0, 0))]);
+        var who = spec.Outfit ?? spec.Race ?? data.Races[0].Record!;
+        if (who.Type == FcsRecordType.AnimalCharacter) return Finish(data, spec, CharacterAppearance.BuildAnimal(data.Db, data.Install.Root, who), null);
+        var loadout = CharacterGenerator.Generate(data.Db, data.Install.Root, who, spec.Seed, spec.Female, null,
+            spec.Race is { } race ? [new GameReference(race.StringId, new ReferenceValues(100, 0, 0))] : null);
         if (spec.Weapon is { } pick)
         {
             // The game's own rule: what does not fit the 7 x 1 hip slot hangs on the back. The ragdoll holds those with both hands.
@@ -94,10 +97,33 @@ public sealed partial class Fighter
         data.Dress(loadout, spec);
         // Not "drawn": then the appearance holds each weapon both ways, in the hand and put away, and the view shows one.
         var look = CharacterAppearance.Build(data.Db, data.Install.Root, who.StringId, new CharacterOptions { Female = spec.Female, Loadout = loadout });
+        return Finish(data, spec, look, spec.Leaf);
+    }
+
+    /// <summary>Somebody in exactly this kit.</summary>
+    public static Fighter Of(GameData data, GameRecord body, Loadout kit) =>
+        Finish(data, new FighterSpec(null, kit.Female, body, 1, null), CharacterAppearance.Build(data.Db, data.Install.Root, body.StringId, new CharacterOptions { Female = kit.Female, Loadout = kit }), null);
+
+    /// <summary>Meitou's title screen wanderer, in the clothes and the build the title gives him.</summary>
+    public static Fighter Wanderer(GameData data, GameRecord body)
+    {
+        string[] gear = [.. new[] { "Iron Hat", "Dustcoat", "Drifter's Leather Pants", "Drifter's Boots", "Katana", "Small Backpack" }.Where(n => data.Db.Records.Values.Any(r => r.BaseName == n))];
+        var look = CharacterAppearance.Build(data.Db, data.Install.Root, body.StringId, new CharacterOptions { Female = false, Naked = true, Equip = gear });
+        var shape = CharacterShape.InputFor(data.Db, look);
+        look.Shape = shape with
+        {
+            Muscle = 0.6f,
+            Sliders = new Dictionary<string, float>(shape.Sliders, StringComparer.Ordinal) { ["Shoulders"] = 111, ["Frame"] = 105, ["Chest"] = 106, ["Arm bulk"] = 110, ["Neck width"] = 106, ["Waist"] = 99 },
+        };
+        return Finish(data, new FighterSpec(null, false, body, 1, null), look, null);
+    }
+
+    static Fighter Finish(GameData data, FighterSpec spec, CharacterAppearance look, LeafChoice? cloth)
+    {
         var setup = data.Rigs.For(look) ?? throw new InvalidDataException($"{look.BodyMesh}: its skeleton did not load");
         var leafItems = new List<LeafItem>();
         var leafNotes = new List<string>();
-        var leaf = spec.Leaf is { } wanted ? LeafDoor.Extend(data, look, setup, wanted, leafItems, leafNotes) : null;
+        var leaf = cloth is { } wanted ? LeafDoor.Extend(data, look, setup, wanted, leafItems, leafNotes) : null;
         if (leaf is not null) setup = leaf.Setup;
         var weapon = spec.Weapon ?? look.Parts.FirstOrDefault(p => p.Slot == AttachSlot.Weapon && p.Record.Type == FcsRecordType.Weapon)?.Record;
         var notes = new System.Collections.Concurrent.ConcurrentBag<string>();
@@ -138,6 +164,7 @@ public sealed partial class Fighter
         var path = data.Assets.FindMesh(c.BodyMesh) ?? throw new FileNotFoundException($"body mesh {c.BodyMesh} not found");
         var hidden = c.HiddenParts != 0 && Image(data, c.PartMap) is { } map ? (Func<Vector2, bool>)(uv => (PartBit(map, uv) & c.HiddenParts) != 0) : null;
         var part = Mesh(path, "body", rig, c, hidden);
+        if (c.Animal is not null) { part.Image = Opaque(Image(data, c.BodyTexture)); return part; }   // an animal's head is part of its body's picture
         part.Image = BodyImage(data, c);
         // The picture holds the head above the body: v -1..0 is the head's half.
         foreach (ref var v in part.Vertices.AsSpan()) v.Uv.Y = (v.Uv.Y + 1) * 0.5f;
@@ -171,7 +198,16 @@ public sealed partial class Fighter
         return part;
     }
 
-    static FighterPart Mesh(string path, string name, SkeletonRig rig, CharacterAppearance? morphs, Func<Vector2, bool>? hidden)
+    /// <summary>A mesh of the game by itself, with its own picture.</summary>
+    public static FighterPart Thing(GameData data, string path)
+    {
+        var part = Mesh(path, Path.GetFileName(path), null, null, null);
+        var name = OgreMeshReader.ReadFile(path).SubMeshes.FirstOrDefault()?.MaterialName ?? "";
+        part.Image = Opaque(Image(data, data.Materials.Candidates(path, new OgreSubMesh { MaterialName = name }).FirstOrDefault()?.Diffuse));
+        return part;
+    }
+
+    static FighterPart Mesh(string path, string name, SkeletonRig? rig, CharacterAppearance? morphs, Func<Vector2, bool>? hidden)
     {
         var mesh = OgreMeshReader.ReadFile(path);
         var verts = new List<Vertex>();
@@ -186,7 +222,7 @@ public sealed partial class Fighter
             else
             {
                 if (sub.UseSharedVertices) shared = start;
-                var set = Read(data, sub.UseSharedVertices ? mesh.BoneAssignments : sub.BoneAssignments, rig.BoneCount);
+                var set = Read(data, sub.UseSharedVertices ? mesh.BoneAssignments : sub.BoneAssignments, rig?.BoneCount ?? 0);
                 if (morphs is not null) Morph(mesh, s, set, morphs);
                 verts.AddRange(set);
             }
@@ -243,7 +279,13 @@ public sealed partial class Fighter
 
     // ---- Textures -----------------------------------------------------------------------------------------------------------------------
 
-    const int MaxSide = 2048;
+    const int FullSide = 2048;
+    /// <summary>
+    /// How large the pictures of whoever is being built may be, on their longer side; 0: full size. The people of a scene are many and stand further
+    /// off: at full size each of them held about 140 MB, a location's nine more than a GB.
+    /// </summary>
+    public static readonly AsyncLocal<int> Detail = new();
+    static int MaxSide => Detail.Value is > 0 and var side ? side : FullSide;
 
     static RgbaImage? Image(GameData data, string? name)
     {
@@ -396,24 +438,27 @@ public sealed partial class Fighter
     public ActiveLayer[] Layers(LayerDef? clip, float time, bool loops, float breath, LayerDef? old = null, float oldTime = 0, float mix = 1)
     {
         var layers = new List<ActiveLayer>();
-        bool held = clip is not null && clip.Clip.Length <= HeldPose;
+        bool held = clip is not null && (clip.Clip.Length <= HeldPose || Still(clip));
         // Blocks move the upper body alone and gaits often the lower: the fighting stance has the rest.
         foreach (var (part, w) in new[] { (clip, mix), (old, 1 - mix) })
             if (part is not null && w > 0.001f && !Ready(part))
             {
-                if (_ready is { } r && !Moves(part, "Bip01 L Thigh")) layers.Add(new ActiveLayer(_legs.GetOrAdd((r, part), x => Without(x.Item1, x.Item2)), breath, w));
+                if (_ready is { } r && !Moves(part, "Bip01 L Thigh")) layers.Add(new ActiveLayer(_legs.GetOrAdd((r, part), x => Without(x.Item1, x.Item2)), Still(r) ? 0 : breath, w));
                 else if (WeaponOut && _guard is { } g && !Moves(part, "Bip01 R UpperArm")) layers.Add(new ActiveLayer(_legs.GetOrAdd((g, part), x => Without(x.Item1, x.Item2)), breath, w));
             }
         float up = _guard is null || !WeaponOut ? 0 : (Ready(clip) ? mix : 0) + (Ready(old) ? 1 - mix : 0);
         (clip, old) = (AsHeld(clip), AsHeld(old));
         if (clip is not null) layers.Add(new ActiveLayer(clip, held ? 0 : time, mix) { Loops = loops && !held });
-        if (old is not null && mix < 1) layers.Add(new ActiveLayer(old, oldTime, 1 - mix) { Loops = false });
+        if (old is not null && mix < 1) layers.Add(new ActiveLayer(old, Still(old) ? 0 : oldTime, 1 - mix) { Loops = false });
         // Standing or stepping with the weapon out: the arms hold the game's guard for that weapon.
         if (up > 0.001f) layers.Add(new ActiveLayer(_guard!, breath, up));
         if (held && Breathing is { } b) layers.Add(new ActiveLayer(b, breath, 0.5f));
         foreach (var (def, t) in Setup.Fixed) layers.Add(new ActiveLayer(def, t, 1));
         return [.. layers];
     }
+
+    /// <summary>A clip as the game reads it by its name alone.</summary>
+    public LayerDef? Plain(string name) => Rig.Layer(_db!, name);
 
     LayerDef? Breathing { get; init; }
 

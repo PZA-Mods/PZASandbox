@@ -2,7 +2,7 @@
 
 [![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/V1V52D7I3O)
 
-| Version | 0.5.0 (2026-12-23), test build |
+| Version | 0.9.0 (2026-12-29), test build |
 |---|---|
 | For | Kenshi on Windows 10 or 11 |
 | Author, licence | PZA, GPLv3 or later |
@@ -16,6 +16,8 @@ Watch Kenshi's fighters without starting the game. Pick a race, an outfit, a wea
 - **Two fighters.** They trade blows with the attacks and guards their weapons have.
 - **Drag and drop.** Put clips on a timeline for each fighter.
 - **Hits and ragdolls.** Click a body part to hit it, or knock the fighter out.
+- **Walk the fighter.** Steer with the keys over slopes, stairs, low drops and ledges.
+- **Title-screen places.** Stand people and creatures in a scene, choose several at once, move, turn, delete and undo.
 - **Reset all.** One button puts everything back to how it was on the first start.
 - **Your own clips.** Add a folder with `.skeleton` files, and new ones show up as you export them.
 - **Moving cloth and hair**, if you have [LEAF for Meitou](https://github.com/PZA-Mods/LEAFMeitou) installed.
@@ -39,7 +41,7 @@ If Kenshi is not found by itself, the program asks for its folder. F1 shows the 
 Found a problem? Open an issue with your Windows version, your graphics card and the message you saw.
 
 ## Source
-`PZASandbox` is the program, `ActiveRagdoll` the hit and ragdoll physics, `Motion` the shared landing and stumble maths. How to build: [BUILD.md](BUILD.md).
+`PZASandbox` is the program, `ActiveRagdoll` the hit and ragdoll physics, `Motion` the shared movement rules (landing, stumbles, balance, foot placement). How to build: [BUILD.md](BUILD.md).
 
 It is built on [Meitou](https://github.com/VlcekM/MeitouClient) 0.44.0 (GPLv3), which reads and animates the game's files. Other credits: [NOTICES.txt](NOTICES.txt) and [ActiveRagdoll/NOTICE.md](ActiveRagdoll/NOTICE.md).
 

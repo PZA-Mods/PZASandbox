@@ -45,7 +45,9 @@ public readonly record struct HumanoidRaceProfile(
     float MassScale,
     float RadiusScale,
     float ServoForceScale,
-    float BalanceThresholdScale)
+    float BalanceThresholdScale,
+    /// <summary>0.20.0: how much of a power suit is worn, 0 none to 1 a full set (already in the other numbers; the steps read it).</summary>
+    float Suit = 0f)
 {
     public static readonly HumanoidRaceProfile Default = new(HumanoidRaceKind.Human, 1f, 1f, 1f, 1f);
 
@@ -102,6 +104,22 @@ public readonly record struct HumanoidRaceProfile(
             force *= Math.Clamp(MathF.Pow(s, 2.1f), 0.60f, 2.00f);
         }
         return new HumanoidRaceProfile(kind, mass, radius, force, bal);
+    }
+
+    /// <summary>What a full power suit adds: weight, the servos that carry it, and a harder stand.</summary>
+    public const float SuitMass = 0.6f, SuitForce = 0.6f, SuitBalance = 0.5f, SuitStepTime = 0.25f;
+
+    /// <summary>0.20.0: the same body in a power suit (<paramref name="share"/> 0 none, 1 a full set).</summary>
+    public HumanoidRaceProfile InSuit(float share)
+    {
+        float s = float.IsFinite(share) ? Math.Clamp(share, 0f, 1f) : 0f;
+        return s <= 0f ? this : this with
+        {
+            MassScale = MassScale * (1f + SuitMass * s),
+            ServoForceScale = ServoForceScale * (1f + SuitForce * s),
+            BalanceThresholdScale = BalanceThresholdScale * (1f + SuitBalance * s),
+            Suit = s,
+        };
     }
 }
 

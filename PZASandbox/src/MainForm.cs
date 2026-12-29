@@ -33,6 +33,8 @@ public sealed class Remembered : Person
     public List<string> ClipFolders { get; set; } = [];
     public bool Leaf { get; set; } = true;
     public bool PlayNew { get; set; }
+    /// <summary>The game as Lo-Fi made it: no mod is read.</summary>
+    public bool Vanilla { get; set; }
     /// <summary>The Kenshi folder the player picked, when it was not found by itself.</summary>
     public string? Game { get; set; }
     public string? Liveliness { get; set; }
@@ -46,7 +48,7 @@ public sealed class Remembered : Person
     }
 
     /// <summary>As on the first start; only the folders the player picked stay.</summary>
-    public Remembered Fresh() => new() { Game = Game, ClipFolders = ClipFolders };
+    public Remembered Fresh() => new() { Vanilla = Vanilla, Game = Game, ClipFolders = ClipFolders };
 
     public void Save()
     {
@@ -79,6 +81,8 @@ public sealed partial class MainForm : Form
     readonly Words _news = new("", Skin.Dim, height: 30);
     /// <summary>The window closed to open again with everything at its default.</summary>
     public bool ResetAsked { get; private set; }
+    /// <summary>The window closed to start with other files of the game.</summary>
+    public bool StartAgain { get; private set; }
     public void ResetAll() { ResetAsked = true; Close(); }
     /// <summary>The fighter the pages at the sides are about.</summary>
     int _who;
@@ -103,7 +107,8 @@ public sealed partial class MainForm : Form
     readonly SearchList<Choice> _weapons = new(c => c.Label, "Search weapons", c => c.Source);
     readonly SearchList<ClipRef> _clips = new(c => c.Label, "Search clips", c => c.Source, dragsOut: true);
     readonly Chooser<Choice> _race;
-    readonly Chooser<string> _arena;
+    readonly Chooser<string> _arena, _place;
+    readonly Pill _photo;
     readonly Choices _sex, _source, _liveliness;
     readonly Slider _time;
     readonly Switch _leafOn;
@@ -116,6 +121,9 @@ public sealed partial class MainForm : Form
     readonly List<(Slider Slider, float Default)> _tuning = [];
 
     static readonly Choice OwnClothes = new("(underwear only)", null), OwnWeapon = new("(the outfit's own)", null);
+    /// <summary>In place of a race: the one the outfit's owner has, playable or not.</summary>
+    public const string OwnRace = "own";
+    static readonly Choice TheirRace = new("(the outfit owner's race)", null);
     static readonly Choice AsDressed = new("as dressed", null), Bare = new("nothing", null);
     static readonly string[] ArenaNames = ["Flat", "Slope 15°", "Slope 30°", "Stairs", "Ledge", "Wall", "Kenshi hills"];
 
@@ -142,7 +150,7 @@ public sealed partial class MainForm : Form
         MinimumSize = new Size(Math.Min(LogicalToDeviceUnits(1120), Width), Math.Min(LogicalToDeviceUnits(660), Height));
 
         // ---- Left: who, with what, and what moves
-        _race = new Chooser<Choice>("", c => c.Label, r => { Who.Race = r.Record!.StringId; Rebuild(); }, source: c => c.Source);
+        _race = new Chooser<Choice>("", c => c.Label, r => { Who.Race = r.Record?.StringId ?? OwnRace; Rebuild(); }, source: c => c.Source);
         _sex = new Choices(["Male", "Female"], memory.Female ? 1 : 0, k => { Who.Female = k == 1; Rebuild(); });
         var fighter = new Stack(0, 12, false, false,
             (Stack.Card((Words.Heading("Race"), 0), (_race, 0), (_sex, 0)), 0),
@@ -181,8 +189,14 @@ public sealed partial class MainForm : Form
                 (new Slider("Damage", 5, 200, 5, _damage, "0", v => _damage = v, "How hard a click hits.", _tips), 0),
                 (Stack.Row((new Pill("Hit again", HitAgain), 1), (new Pill("Knock out", () => _stage.KnockOut(HitDirection(), _damage)), 1)), 0),
                 (Stack.Row((new Pill("Get up", _stage.GetUp), 1), (new Pill("Reset", _stage.Reset), 1)), 0),
+                (new Switch("Knock-outs by Meitou's own ragdoll", true, on => Stage.OwnRagdolls = on), 0),
                 (new Switch("Arrow hits", false, on => _projectile = on), 0), (new Switch("Hit every 3 seconds", false, on => (_autoHit, _sinceHit) = (on, 3)), 0),
                 (new Switch("Show physics bodies", false, on => _bodies = on), 0), (new Switch("Show the clip's own pose", false, on => _ghost = on), 0)), 0),
+            (Stack.Card((Words.Heading("On the move"), 0),
+                (new Switch("Feet on the ground, lean in turns", true, on => Stage.Grounded = on), 0),
+                (_lapPick = new Choices(["Stand", "Walk", "Run", "Square"], 0, SetLap), 0),
+                (new Words("Arrow keys or W A S D walk it, Shift runs", Skin.Dim, Skin.Small), 0),
+                (new Pill("Back where it started", SteerHome), 0)), 0),
             (Stack.Card((Stack.Row((Words.Heading("Active Ragdoll settings"), 1), (new Pill("Defaults", () => _tuning.ForEach(x => { x.Slider.Value = x.Default; })), 0)), 0),
                 (Tune("Hit strength", 0.2f, 3, 0.1f, t.HitImpulseScale, v => t.HitImpulseScale = v, "Hit Impulse Strength in the mod's settings."), 0),
                 (Tune("Muscle stiffness", 0.5f, 4, 0.1f, t.MuscleStiffnessScale, v => t.MuscleStiffnessScale = v, "Muscle Stiffness in the mod's settings."), 0),
@@ -190,18 +204,24 @@ public sealed partial class MainForm : Form
                 (Tune("Balance", 1, 12, 0.5f, t.BalanceThreshold, v => t.BalanceThreshold = v, "Balance Threshold in the mod's settings: lower falls sooner."), 0),
                 (Tune("Fall, s", 0.6f, 3, 0.1f, t.FallSeconds, v => t.FallSeconds = v, "Fall Time in the mod's settings."), 0),
                 (Tune("Get up, s", 0.35f, 1.5f, 0.05f, t.GetUpSeconds, v => t.GetUpSeconds = v, "Get-Up Time in the mod's settings."), 0)), 0));
-        var right = new Pages(("Clips", clips), ("Ragdoll", ragdoll));
+        var right = _rightPages = new Pages(("Clips", clips), ("Scene", _scenePage = ScenePage()), ("Ragdoll", ragdoll));
 
         // ---- Middle: the camera above the stage, time below it
         Pill Look(string name, float turn) => new(name, () => LookFrom(turn));
         _arena = new Chooser<string>("Ground", n => n, n => SetArena(Array.IndexOf(ArenaNames, n)), 190);
         _arena.SetItems(ArenaNames, ArenaNames[0]);
+        _place = new Chooser<string>("Location", n => n, PickPlace, 250);
+        _place.SetItems([Studio, .. TitlePlace.All.Select(p => p.Name)], Studio);
+        _photo = new Pill("Take its photo", TakePhoto) { Visible = false };
+        _tips.SetToolTip(_photo, "Your own Meitou draws this place once, without people, and the picture is kept on this computer");
         var centre = new Pill("Center camera", CentreCamera, strong: true, Sign.Centre);
         _tips.SetToolTip(centre, "Back to the whole fighter, seen from the front (F)");
         var reset = new Pill("Reset all", ResetAll);
         _tips.SetToolTip(reset, "Everything as on the very first start: both fighters, gear, clips, lanes, ground and sliders. Your clip folders stay.");
         var camera = new Stack(8, 6, false, true, (centre, 0), (Look("Front", 0), 0), (Look("Side", MathF.PI / 2), 0), (Look("Back", MathF.PI), 0),
             (new Pill("", () => Zoom(1), sign: Sign.Plus), 0), (new Pill("", () => Zoom(-1), sign: Sign.Minus), 0), (new Panel(), 1), (_arena, 0), (reset, 0), (new Pill("Help", ToggleHelp), 0));
+
+        var where = new Stack(8, 6, false, true, (_place, 0), (_photo, 0), (new Panel { Height = 1 }, 1));
 
         _play = new Pill("Pause", TogglePlay, sign: Sign.Pause);
         _time = new Slider("", 0, 1, 0.001f, 0, "", v => { if (_showing) _show.Seek(_show.Length * v, Stages); else if (_stage.Clip is { } c) _stage.ClipTime = c.Clip.Length * v; });
@@ -215,8 +235,18 @@ public sealed partial class MainForm : Form
         _twoSwitch = new Switch("Second fighter", memory.Two, SetTwo);
         var fight = new Pill("Fight", Fight, strong: true, Sign.Play);
         _tips.SetToolTip(fight, "The two trade blows; every blow is written on the lanes");
+        var plain = new Switch("Vanilla only", memory.Vanilla, on => { _memory.Vanilla = on; StartAgain = true; Close(); });
+        _tips.SetToolTip(plain, "Starts the sandbox again without any of your mods. What you save then looks the same for everybody");
+        var duel = new Pill("Duel", () => WriteDuel(16, Environment.TickCount, true));
+        _tips.SetToolTip(duel, "Writes a whole duel onto the lanes out of the game's own clips: every blow is blocked or staggers the other. Press again for another one");
+        var open = new Pill("Open", OpenScene);
+        _tips.SetToolTip(open, "Opens a saved scene: both fighters and their lanes");
+        var save = new Pill("Save", SaveScene);
+        _tips.SetToolTip(save, "Saves both fighters and the lanes as a scene, to open here again or to play on Meitou's title screen with PZA's Scene Scouter");
+        var inGame = new Pill("See in game", SeeInGame);
+        _tips.SetToolTip(inGame, "Plays this scene at its Location on Meitou's title screen, with PZA's Scene Scouter. Starts Meitou when it is not running");
         var lanes = new Stack(8, 6, false, false,
-            (Stack.Row((fight, 0), (new Pill("Play lanes", PlayLanes), 0), (new Pill("Clear", ClearLanes), 0), (_twoSwitch, 0), (_news, 1)), 0), (_tracks, 0));
+            (Stack.Row((fight, 0), (duel, 0), (new Pill("Play lanes", PlayLanes), 0), (new Pill("Clear", ClearLanes), 0), (open, 0), (save, 0), (inGame, 0), (_twoSwitch, 0), (plain, 0), (_news, 1)), 0), (_tracks, 0));
 
         var hint = new Words("Click: hit     Drag: turn     Right-drag: move     Wheel: zoom", Skin.Dim, Skin.Small, at: TextFormatFlags.Right);
         var foot = new Stack(0, 8, false, true, (_status, 1), (hint, 1)) { Padding = new Padding(LogicalToDeviceUnits(12), 0, LogicalToDeviceUnits(12), 0) };
@@ -225,7 +255,7 @@ public sealed partial class MainForm : Form
         _port.Dock = DockStyle.Fill;
         stagePanel.Controls.Add(_help); stagePanel.Controls.Add(_port);
         foot.Height = LogicalToDeviceUnits(26);
-        var middle = new Stack(0, 0, false, false, (camera, 0), (stagePanel, 1), (lanes, 0), (bar, 0), (foot, 0)) { Dock = DockStyle.Fill, Margin = Padding.Empty };
+        var middle = new Stack(0, 0, false, false, (camera, 0), (where, 0), (stagePanel, 1), (lanes, 0), (bar, 0), (foot, 0)) { Dock = DockStyle.Fill, Margin = Padding.Empty };
 
         _title = new TitleBar(this, Update_) { Margin = Padding.Empty };
         var all = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 2, Margin = Padding.Empty };
@@ -265,10 +295,27 @@ public sealed partial class MainForm : Form
     float Face => _memory.Two && _all[1].Fighter is not null ? FaceOf(_all[0]) + MathF.PI / 2 - 0.45f : FaceOf(_stage);
     static float FaceOf(Stage s) => s.Fighter is { } f && Vector3.TransformNormal(f.Ahead, CharacterRigs.Placement(f.Setup, Vector3.Zero, s.Yaw, 1)) is var a ? MathF.Atan2(a.X, a.Z) : 0;
 
-    void CentreCamera() => (_follow, _going) = (true, (Face + 0.45f, 0.12f, Whole));
-    void LookFrom(float turn) => (_follow, _going) = (true, (FaceOf(_stage) + turn, 0.08f, _going?.Distance ?? _camera.Distance));
+    void CentreCamera()
+    {
+        if (_camera.Place is { } p) { p.Zoom = p.Near(StageAspect); return; }
+        (_follow, _going) = (true, (Face + 0.45f, 0.12f, Whole));
+    }
+    float StageAspect => (float)Math.Max(1, _port.ClientSize.Width) / Math.Max(1, _port.ClientSize.Height);
+    /// <summary>Enlarges a location's picture around its people.</summary>
+    bool ZoomPlace(float by)
+    {
+        if (_camera.Place is not { } p) return false;
+        p.Zoom = Math.Clamp(p.Zoom * by, 1, PlaceView.Closest);
+        return true;
+    }
+    void LookFrom(float turn)
+    {
+        if (_camera.Place is not null) { Say("A location is a picture and cannot turn. Wheel: closer. Right-drag: move the people. Location > Studio: turn freely"); return; }
+        (_follow, _going) = (true, (FaceOf(_stage) + turn, 0.08f, _going?.Distance ?? _camera.Distance));
+    }
     void Zoom(int closer)
     {
+        if (ZoomPlace(MathF.Pow(1.33f, closer))) return;
         var now = _going ?? (_camera.Yaw, _camera.Pitch, _camera.Distance);
         _going = now with { Distance = Math.Clamp(now.Distance * MathF.Pow(0.75f, closer), 8, 600) };
     }
@@ -299,6 +346,21 @@ public sealed partial class MainForm : Form
             LANES
             Drag clips from the list onto lane A or B. Drag a block to move it, right-click it or pull it off to take it out.
             Clips fade into each other and go on from where the last one ended. Play lanes starts from the beginning.
+            Duel writes a whole one out of the game's own clips; press it again for another. At the end the two walk back to
+            their places, so that it can go round without a jump.
+
+            Vanilla only starts the sandbox again without your mods. Many combat mods replace the game's own swings under the same
+            name, so make a scene that others will see with it on.
+
+            SAVE AND OPEN
+            Save writes both fighters and their lanes into one small file and says whether all of it is vanilla or which mods it
+            needs. Open brings it back. PZA's Scene Scouter plays such a file on Meitou's title screen.
+            Hits and knock-outs of the ragdoll are not saved, only the clips.
+
+            SCENE PAGE
+            Everybody else in the scene. Pick a person, an animal or a prop; it stands in the middle. Then set the time on the lanes,
+            click the ground, and it is there at that second. Do that again at other times and it walks or runs from one to the
+            next. Standing clip is what it does while it waits. The fighters are in the scene can take the two of them out.
 
             NEW VERSIONS
             At the start the program asks GitHub for a newer version. An orange Update button then shows at the top right: it fetches
@@ -313,6 +375,10 @@ public sealed partial class MainForm : Form
 
             HITTING
             Click a body part to hit it, away from you, with the Damage on the Ragdoll page.
+            Dead (Scene page): choose somebody and pick "Dead: falls and stays down" under Standing: a person drops as a ragdoll where it stands, an animal plays the game's own fall. Then choose who is to eat and press "Feed on the dead": they gather round the nearest body. Standing only shows while somebody stands still; on its way it walks or runs by the game's gaits.
+            On the move (Ragdoll page): Active Ragdoll also places the feet on the ground they stand on and leans the body into a turn, as in the game, for the fighters and for everybody on the Scene page; the switch shows the clip alone. Walk, Run and Square send the fighter round an eight or a square so that it shows; pick a slope or the stairs as Ground. The line beside Hits says what it is doing.
+            Walking the fighter: the arrow keys or W A S D walk it where the picture shows, Shift runs, Home puts it back where it started. It climbs stairs and steps, stops at a wall, lands on its feet from a low drop (graded as PZA's Motion grades a landing in the game: the knees take it, a stumble, onto the hands) and tumbles off a ledge of 1.5 m or more, thrown as PZA's WASD Control throws it. Pick Stairs or Ledge as Ground, or walk a title screen location: its buildings, stairs and rocks count there.
+            Knock out: the body is handed to Meitou's own ragdoll, the same code the game runs for whoever is knocked out, so it falls down stairs and off ledges as it does there, and it gets up where it came to lie. The switch on the Ragdoll page shows Active Ragdoll's guided collapse alone instead. It starts from Meitou's standing pose, not from the middle of your clip.
             H: hit again.  K: knock out.  G: get up.  R: reset the fighter.
 
             TIME
@@ -330,8 +396,11 @@ public sealed partial class MainForm : Form
             sashes and cords. Switch one item off to leave it still. Weapons that are put away swing with Meitou's own spring,
             which the game's Gear Sway setting controls. Cloth lies on a stowed weapon, as in the game.
 
+            LOCATION
+            The game's own places, as the title screen sees them. Each is a picture your own Meitou took: people stand on its real ground, but it cannot turn. Center camera or the wheel: closer. Drag anyone or anything to move it, drag it with the right button to turn it, and press Delete (or right-click it) to remove it. Several at once: drag a box round them from an empty spot, or Shift+click one after another, or Ctrl+A for all (in the studio: Shift and drag for the box; in the list on the Scene page: Shift or Ctrl and click). Then drag, turn, copy or remove one of them and all go along, keeping their places among each other; Esc or a click beside them lets them go. Ctrl+Z takes back whatever you did to them, moves too, and Ctrl+Y does it again. Ctrl+C copies who is chosen and Ctrl+V puts more of them where the mouse is, in another location too; or hold Ctrl and drag, press Ctrl+D, or right-click. Every location has its own scene: who belongs there comes by itself (Weak Thralls run through Venge, Swampers walk about and chat), and what you made is there again when you come back, until you close the program: save what you want to keep. "Start this location over" on the Scene page brings back only who belongs there. A fight made in the studio comes along to a location. Buildings count: put somebody on a tower or a deck and it stands up there, and whoever is behind a wall is hidden. Right-drag beside them moves the whole scene. The places called "My ..." are the ones captured with PZA's Scene Scouter; their creatures come along. The fighters stay out of a location until you give them clips, or switch them on on the Scene page: in the game Meitou's own wanderer stands there. You see him where the title puts him: drag him anywhere, turn the wheel over him to bring him nearer or push him back, right-drag to turn him, right-click for the ground, the rock and his own spot. "See in game" plays the scene there on Meitou's title screen (with PZA's Scene Scouter 0.10).
+
             CLIPS
-            Game: all this race can play. Attacks: the combat moves. My clips: the .skeleton files in folders you add (and PZA's Kenshi Motion Lab's exports, when it is here), newest first. "Play new clips" plays a single new one at once; a batch, or one that comes during a fight, is only listed.
+            Game: all this race can play. Attacks: the combat moves. My clips: the .skeleton files in folders you add (and PZA's Kenshi Motion Lab's exports, when it is here), newest first. Each move is there once: its newest file for this fighter's body. "From" shows one mod or folder alone: a folder's subfolders are its sources. "Play new clips" plays a single new one at once; a batch, or one that comes during a fight, is only listed.
 
             RAGDOLL
             Active Ragdoll's own code and settings; it starts with the first hit. Bodies: green strong, yellow weakened, red limp.
@@ -352,17 +421,30 @@ public sealed partial class MainForm : Form
 
     void Wire()
     {
-        foreach (var p in _people) if (_data.Races.All(r => r.Record!.StringId != p.Race)) p.Race = (_data.Races.FirstOrDefault(r => r.Label == "Greenlander") ?? _data.Races[0]).Record!.StringId;
+        foreach (var p in _people) if (p.Race != OwnRace && _data.Races.All(r => r.Record!.StringId != p.Race)) p.Race = (_data.Races.FirstOrDefault(r => r.Label == "Greenlander") ?? _data.Races[0]).Record!.StringId;
         _outfitList = [OwnClothes, .. _data.Outfits];
         _weaponList = [OwnWeapon, .. _data.Weapons];
         ShowWho();
         _outfits.Picked += c => { Who.Outfit = c.Record?.StringId; Rebuild(); };
         _weapons.Picked += c => { Who.Weapon = c.Record?.StringId; Rebuild(); };
         _clips.Picked += PlayClip;
-        _port.MouseDown += (_, e) => { _port.Focus(); _mouse = e.Location; if (e.Button == MouseButtons.Left) _press = (e.Location, false); };
-        _port.MouseMove += (_, e) => Drag(e);
-        _port.MouseUp += (_, e) => { if (e.Button == MouseButtons.Left && _press is { Moved: false }) HitAt(e.Location, _port.ClientSize); _press = null; };
-        MouseWheel += (_, e) => { if (_port.ClientRectangle.Contains(_port.PointToClient(Cursor.Position))) (_going, _camera.Distance) = (null, Math.Clamp(_camera.Distance * MathF.Pow(0.88f, e.Delta / 120f), 8, 600)); };
+        _port.MouseDown += (_, e) =>
+        {
+            _port.Focus();
+            _mouse = e.Location;
+            if (e.Button == MouseButtons.Left) PressAt(e.Location, (ModifierKeys & Keys.Shift) != 0, (ModifierKeys & Keys.Control) != 0);
+            else if (e.Button == MouseButtons.Right && !StartTurn(e.Location)) _rightAt = e.Location;
+        };
+        _port.MouseMove += (_, e) => { Drag(e); if (e.Button == MouseButtons.None) _port.Cursor = Under(e.Location).Any ? Cursors.SizeAll : Cursors.Default; };
+        _port.MouseUp += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left) { ReleaseAt(e.Location); return; }
+            if (e.Button != MouseButtons.Right) return;
+            if (_turnsWanderer is { } w) { _turnsWanderer = null; if (!w.Moved) WandererMenu(e.Location); }
+            else if (_turning is { } turned) { _turning = null; if (!turned.Moved) MenuFor(e.Location); }
+            else if (_rightAt is { } at) { _rightAt = null; if (Math.Abs(e.X - at.X) + Math.Abs(e.Y - at.Y) < 5) MenuOfGround(e.Location); }
+        };
+        MouseWheel += (_, e) => { if (_port.ClientRectangle.Contains(_port.PointToClient(Cursor.Position)) && !WheelWanderer(_port.PointToClient(Cursor.Position), -Math.Sign(e.Delta)) && !ZoomPlace(MathF.Pow(1.14f, e.Delta / 120f))) (_going, _camera.Distance) = (null, Math.Clamp(_camera.Distance * MathF.Pow(0.88f, e.Delta / 120f), 8, 600)); };
         _timer.Tick += (_, _) => { if (_clock.Elapsed.TotalSeconds - _last > 0.025) Frame(); };
         if (_memory.Clip is { } name) _all[0].SetClip(new ClipRef(name, name, _memory.ClipFile));
     }
@@ -380,6 +462,17 @@ public sealed partial class MainForm : Form
         _library.Changed += path => { try { BeginInvoke(() => Exported(path)); } catch (InvalidOperationException) { } };
         ListLab();
         LookForUpdate();
+        RefreshClips();
+        Activated += (_, _) => RefreshClips();
+        // A picture taken meanwhile by tools/take_photos.py shows by itself.
+        var look = new System.Windows.Forms.Timer { Interval = 3000, Enabled = true };
+        look.Tick += (_, _) =>
+        {
+            if (_camera.Place is not { Photo: null } bare || _photographing || _held is not null || PlacePhoto.Of(bare.Place) is not { } now) return;
+            try { GoTo(bare.Place.Name, now, _spot.X, _spot.Y, bare.Grid); Say("The picture of " + bare.Place.Name + " is here"); }
+            catch (Exception x) when (GameData.BadFile(x)) { }   // still being written: at the next look
+        };
+        FormClosed += (_, _) => look.Dispose();
     }
 
     NewVersion? _newer;
@@ -435,6 +528,7 @@ public sealed partial class MainForm : Form
         _timer.Stop();
         Application.Idle -= Idle;
         if (!_quiet) Remember();
+        foreach (var x in _cast) x.Dispose();
         _library.Dispose();
         _view?.Dispose();
         _gl?.Dispose();
@@ -467,7 +561,7 @@ public sealed partial class MainForm : Form
         var p = Who;
         static Choice In(IReadOnlyList<Choice> list, string? id, Choice none) => (id is null ? null : list.FirstOrDefault(c => c.Record?.StringId == id)) ?? none;
         _whoTabs.Select(_who);
-        _race.SetItems(_data.Races, In(_data.Races, p.Race, _data.Races[0]));
+        _race.SetItems([TheirRace, .. _data.Races], p.Race == OwnRace ? TheirRace : In(_data.Races, p.Race, _data.Races[0]));
         _sex.Select(p.Female ? 1 : 0);
         _outfits.SetItems(_outfitList, In(_outfitList, p.Outfit, OwnClothes));
         _weapons.SetItems(_weaponList, In(_weaponList, p.Weapon, OwnWeapon));
@@ -504,7 +598,7 @@ public sealed partial class MainForm : Form
     void RebuildAll() { Rebuild(0); if (_memory.Two) Rebuild(1); }
     void Rebuild() => Rebuild(_who);
 
-    FighterSpec SpecOf(Person p) => new(_data.Db.Find(p.Race!)!, p.Female, p.Outfit is { } o ? _data.Db.Find(o) : null, p.Seed, p.Weapon is { } w ? _data.Db.Find(w) : null,
+    FighterSpec SpecOf(Person p) => new(p.Race == OwnRace ? null : _data.Db.Find(p.Race!)!, p.Female, p.Outfit is { } o ? _data.Db.Find(o) : null, p.Seed, p.Weapon is { } w ? _data.Db.Find(w) : null,
         new LeafChoice(_leafOn.Checked, p.LeafStill.ToHashSet(StringComparer.OrdinalIgnoreCase))) { Gear = new Dictionary<string, string>(p.Gear), Best = _memory.Best };
 
     async void Rebuild(int who)
@@ -518,6 +612,7 @@ public sealed partial class MainForm : Form
             var (fighter, clips) = await Task.Run(() => { var f = Fighter.Build(_data, spec); return (f, _data.ClipsOf(f.Look, f.Rig)); });
             if (turn != _building[who] || IsDisposed) return;   // a newer choice is on its way
             Use(fighter, clips, who);
+            Tidy();
         }
         catch (Exception e) when (GameData.BadFile(e))
         {
@@ -525,10 +620,32 @@ public sealed partial class MainForm : Form
         }
     }
 
+    int _dressed;
+    /// <summary>For a check: the next outfit of the list, as a click on it would.</summary>
+    public string DressNext() { var c = _data.Outfits[_dressed++ * 37 % _data.Outfits.Count]; Who.Outfit = c.Record?.StringId; Rebuild(); return c.Label; }
+
     /// <summary>For pictures: builds the second fighter at once.</summary>
     public void BuildSecond() { var f = Fighter.Build(_data, SpecOf(_people[1])); Use(f, _data.ClipsOf(f.Look, f.Rig), 1); }
     public string News => _news.Text;
+    public string Said => _status.Text;
+    /// <summary>The attacks of a fighter with their sources.</summary>
+    public string Attacks(int i) => $"{_all[i].Fighter!.Kind}: " + string.Join("; ", _all[i].Fighter!.Moves(_data).Select(m => $"{m.Name} = {m.AnimName} [{ClipSource(i, new ClipRef(m.AnimName, m.AnimName))}] {m.Kinds}")) + "\nstumbles: " + string.Join("; ", _clipsOf[i].Where(c => c.Name.StartsWith("stumble", StringComparison.OrdinalIgnoreCase)).Select(c => $"{c.Name} [{c.Source}] {_all[i].Fighter!.Known(_data, c)?.Clip.Length:0.00} s"));
+    /// <summary>The lanes in words.</summary>
+    public string Lanes() => string.Join("\n", _show.Lanes.SelectMany((l, i) => l.Select(b => (b.Start, Text: $"{b.Start,6:0.00} s  {(i == 0 ? "A" : "B  ")} {b.Clip.Name}{(b.Guards ? " (guard)" : "")}, {b.Length:0.00} s"))).OrderBy(x => x.Start).Select(x => x.Text)) + $"\n{_show.Length,6:0.00} s  the end";
     public void OpenPage(int left) => _pages.Open(left);
+    Pages _rightPages = null!;
+    /// <summary>Shows My clips from one source ("list": the sources to pick from), for a picture.</summary>
+    public void OpenMyClips(string from)
+    {
+        foreach (var root in ClipLibrary.DefaultRoots()) _library.Add(root);
+        _labClips = _library.List();
+        _source.Select(2);
+        ShowClips();
+        _clips.ShowFrom(from == "list" ? null : from);
+    }
+    /// <summary>Opens the Scene page with one of the others chosen.</summary>
+    public void OpenRightPage(int which) => _rightPages.Open(which);
+    public void OpenScenePage(int which) { _rightPages.Open(1); if (which < _cast.Count) Choose(new Member(_cast[which], null)); }
 
     public void Use(Fighter fighter, List<ClipRef> clips, int who = 0)
     {
@@ -568,6 +685,7 @@ public sealed partial class MainForm : Form
     {
         if (!_memory.Two) { _twoSwitch.Set(true); SetTwo(true); }
         ShowMode(true);
+        _fightersOn.Set(true);
         _show.Fight(Stages);
         if (!_playing) TogglePlay();
         CentreCamera();
@@ -577,11 +695,119 @@ public sealed partial class MainForm : Form
     {
         if (_show.Length <= 0) { Say("Drag clips from the list onto a lane first"); return; }
         ShowMode(true);
+        _show.Settle(Stages);
         _show.Rewind(Stages);
         if (!_playing) TogglePlay();
     }
 
-    void ClearLanes() { _show.Clear(_all); _show.Line(Stages); ShowMode(false); _news.Text = ""; _tracks.Invalidate(); }
+    /// <summary>Whether a lane's clip is the game's own.</summary>
+    bool IsVanilla(int lane, string clip) => ClipSource(lane, new ClipRef(clip, clip)) == GameData.Vanilla;
+    string ClipSource(int lane, ClipRef clip) => _clipsOf[lane].FirstOrDefault(c => c.Name.Equals(clip.Name, StringComparison.OrdinalIgnoreCase))?.Source ?? "";
+
+    public bool WriteDuel(float seconds, int number, bool play)
+    {
+        if (!_memory.Two) { _twoSwitch.Set(true); SetTwo(true); }
+        if (Stages.Any(s => s.Fighter is null)) { Say("The second fighter is still dressing: press Duel again in a moment"); return false; }
+        ShowMode(true);
+        _fightersOn.Set(true);
+        bool made = _show.Duel(Stages, seconds, number, IsVanilla);
+        if (!made) { string why = _show.News ?? ""; ClearLanes(); Say(why); return false; }
+        if (play && !_playing) TogglePlay();
+        CentreCamera();
+        _tracks.Invalidate();
+        return true;
+    }
+
+    static string SceneFolder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "PZA Sandbox scenes");
+
+    void SaveScene()
+    {
+        if (_show.Length <= 0) { Say("Nothing is on the lanes yet: press Duel, or drag clips onto them"); return; }
+        if (Stages.Any(s => s.Fighter is null)) { Say("A fighter is still dressing"); return; }
+        try
+        {
+            Directory.CreateDirectory(SceneFolder);
+            string name = string.Join(" vs ", Stages.Select(s => (s.Fighter!.Spec.Outfit ?? s.Fighter.Look.Race).ShownName()));
+            using var d = new SaveFileDialog
+            {
+                Title = "Save the scene", InitialDirectory = SceneFolder, Filter = "Scene (*" + SceneFile.Extension + ")|*" + SceneFile.Extension, OverwritePrompt = true,
+                FileName = string.Concat(name.Split(Path.GetInvalidFileNameChars())) + SceneFile.Extension,
+            };
+            if (d.ShowDialog(this) != DialogResult.OK) return;
+            Say(SaveTo(d.FileName));
+        }
+        catch (Exception e) when (GameData.BadFile(e)) { Say("The scene was not saved: " + e.Message); }
+    }
+
+    /// <summary>Writes the scene and says what a player of it needs.</summary>
+    public string SaveTo(string path, List<string>? jolts = null)
+    {
+        string name = Path.GetFileName(path);
+        if (name.EndsWith(SceneFile.Extension, StringComparison.OrdinalIgnoreCase)) name = name[..^SceneFile.Extension.Length]; else path = Path.ChangeExtension(path, null) + SceneFile.Extension;
+        var file = _show.Save(Stages, _people, _memory.Best, name, ClipSource, out float apart, jolts);
+        file.Place = _camera.Place?.Write();
+        if (_camera.Place is { Raised: true }) foreach (var f in file.Fighters) f.Heights = [[0, 0, 0]];
+        WriteCast(file);
+        File.WriteAllText(path, file.Text());
+        _tracks.Invalidate();
+        return $"Saved {Path.GetFileName(path)}, {file.Length:0.0} s. " + (file.Needs.Count == 0 ? "Everything in it is vanilla" : "It needs: " + string.Join(", ", file.Needs))
+            + (apart > 1 ? $". Played by clip names a bone is up to {apart * 10:0} cm elsewhere" : "");
+    }
+
+    void OpenScene()
+    {
+        using var d = new OpenFileDialog { Title = "Open a scene", InitialDirectory = Directory.Exists(SceneFolder) ? SceneFolder : "", Filter = "Scene (*" + SceneFile.Extension + ")|*" + SceneFile.Extension };
+        if (d.ShowDialog(this) == DialogResult.OK) OpenFrom(d.FileName);
+    }
+
+    public async void OpenFrom(string path) => await OpenFrom(path, false);
+
+    /// <param name="wait">Build the fighters here and now, for the command line.</param>
+    public async Task OpenFrom(string path, bool wait)
+    {
+        try
+        {
+            var file = SceneFile.Read(path);
+            Say("Opening " + file.Name);
+            bool two = file.Fighters.Count > 1;
+            for (int i = 0; i < file.Fighters.Count; i++)
+            {
+                var (to, from) = (_people[i], file.Fighters[i].Person);
+                (to.Race, to.Female, to.Outfit, to.Seed, to.Weapon, to.Gear, to.LeafStill) = (from.Race ?? OwnRace, from.Female, from.Outfit, from.Seed, from.Weapon, from.Gear ?? [], from.LeafStill ?? []);
+                if (to.Race != OwnRace && _data.Db.Find(to.Race) is null || to.Outfit is { } o && _data.Db.Find(o) is null) throw new InvalidDataException($"{file.Fighters[i].Name} is from a mod that is not in your load order");
+            }
+            if (_memory.Two != two) { _twoSwitch.Set(two); SetTwo(two); }
+            if (file.Place?.Name is { } goes && goes != Here && Keep() is { } left) _kept[Here] = left;     // what was made here waits here
+            ClearLanes();
+            _memory.Best = file.Fighters[0].Best;
+            _best.Set(_memory.Best);
+            var specs = _people.Take(file.Fighters.Count).Select(SpecOf).ToList();
+            List<(Fighter f, List<ClipRef>)> Make() => [.. specs.Select(s => Fighter.Build(_data, s)).Select(f => (f, (List<ClipRef>)[.. _data.ClipsOf(f.Look, f.Rig)]))];
+            var made = wait ? Make() : await Task.Run(Make);
+            List<(SceneExtra, Fighter)> Others() => [.. (file.Extras ?? []).Select(x => (x, Extra.Build(_data, x)))];
+            List<Prop> Things() => [.. (file.Props ?? []).Select(x => Prop.Build(_data, x))];
+            var (cast, props) = wait ? (Others(), Things()) : await Task.Run(() => (Others(), Things()));
+            if (IsDisposed) return;
+            for (int i = 0; i < made.Count; i++) { _building[i]++; Use(made[i].f, made[i].Item2, i); }
+            ShowWho();
+            ShowMode(true);
+            if (file.Place is { } there && TitlePlace.All.Any(p => p.Name == there.Name) && there.Screen is [var sx and > 0 and < 1, var sy and > 0 and < 1]) { _spot = new(sx, sy); GoTo(there.Name, null, sx, sy, false); if (there.Raised is true && _camera.Place is { } low && Floors.Of(_data, low.Place).GetAwaiter().GetResult() is not null) Stand(low.At(_data, sx, sy)); }
+            var gone = _show.Open(file, Stages);
+            SetCast(cast, props);
+            _fightersOn.Set(file.NoFighters is not true);
+            _undo.Clear(); _redo.Clear();
+            _settled = Here;
+            if (file.Place is { } spot) ReadWanderer(spot);
+            if (_camera.Place is not null) await BringWanderer(wait);
+            if (!_playing && !_quiet) TogglePlay();
+            if (file.NoFighters is true && _camera.Place is { } whole) whole.Zoom = 1; else CentreCamera();
+            _tracks.Invalidate();
+            Say($"{file.Name}, {_show.Length:0.0} s" + (gone.Count > 0 ? ". Clips you do not have are left out: " + string.Join(", ", gone.Distinct()) : ""));
+        }
+        catch (Exception e) when (GameData.BadFile(e)) { Say("Could not open that: " + e.Message); }
+    }
+
+    void ClearLanes() { if (_cast.Count + _props.Count > 0) Mark("clearing the scene"); SetCast([], []); _show.Clear(_all); _show.Line(Stages); ShowMode(false); _news.Text = ""; _tracks.Invalidate(); }
 
     /// <summary>A clip lands on a lane.</summary>
     public void Drop(ClipRef clip, int lane, float at)
@@ -589,6 +815,7 @@ public sealed partial class MainForm : Form
         if (_all[lane].Fighter is not { } f || f.Known(_data, clip) is not { } def) { Say($"This fighter cannot play {clip.Name}"); return; }
         _show.Put(lane, new Block(clip, at, def.Clip.Length <= Fighter.HeldPose ? 1 : Math.Max(PZA.Sandbox.Show.Shortest, def.Clip.Length)));
         ShowMode(true);
+        _fightersOn.Set(true);
         Say($"{clip.Label} on lane {(lane == 0 ? "A" : "B")}. Drag it to move it; right-click, or pull it off the lanes, to take it out");
         _tracks.Invalidate();
     }
@@ -597,14 +824,128 @@ public sealed partial class MainForm : Form
     {
         try
         {
+            var (from, left) = (Here, _camera.Place is null ? null : Keep());
+            _camera.Place = null;
+            _photo.Visible = false;
+            _place.SetItems(_place.Items, Studio);
             var arena = MakeArena(k, _data);
             foreach (var x in _all) x.SetArena(arena);
+            foreach (var x in _cast) x.Stage.SetArena(arena);
             _show.Line(Stages);
             _gl?.MakeCurrent();
             _view?.SetArena(_stage.Arena);
+            if (from != Studio) Swap(from, left);
             Say(_stage.Arena.Note.Length > 0 ? _stage.Arena.Note : "Flat ground, one square is one metre");
         }
         catch (Exception e) when (GameData.BadFile(e)) { Say("That ground did not load: " + e.Message); }
+    }
+
+    // ---- Title screen locations -----------------------------------------------------------------------------------------------------------
+
+    const string Studio = "Studio";
+    bool _photographing;
+
+    /// <summary>Goes to a title screen location: its view, its ground and, when there is one, its photograph.</summary>
+    public string GoTo(string name, string? photo, float x, float y, bool grid)
+    {
+        var place = TitlePlace.All.FirstOrDefault(p => p.Name == name) ?? TitlePlace.All.FirstOrDefault(p => p.Name.StartsWith(name, StringComparison.OrdinalIgnoreCase)) ?? throw new KeyNotFoundException("no title screen location " + name);
+        var view = PlaceView.Open(_data, place, photo ?? PlacePhoto.Of(place), x, y);
+        view.Grid = grid;
+        if (view.Photo is null) view.Plate = PlaceView.Sign(place.Name, _photographing ? "Meitou is taking its picture..." : "There is no picture of this place yet. Press \"Take its photo\": your own Meitou draws it once, in about a minute.");
+        Stand(view);
+        _place.SetItems(_place.Items, place.Name);
+        return $"{place.Name}: {view.Origin.X:0}, {view.Origin.Y:0}, {view.Origin.Z:0}, {view.Eye.Length():0} units from the eye";
+    }
+
+    /// <summary>Puts the stage somewhere in a location; null: back to the studio.</summary>
+    void Stand(PlaceView? view)
+    {
+        var ground = view?.Ground ?? MakeArena(Math.Max(0, Array.IndexOf(ArenaNames, _arena.Current)), _data);
+        foreach (var s in _all) { s.SetArena(ground); GroundOf(s, view); }
+        (_steerOn, _steerHas, _show.Free[0], _show.Free[1]) = (null, false, false, false);
+        foreach (var x in _cast) x.Stage.SetArena(ground);
+        _wanderer?.SetArena(ground);
+        _show.Line(Stages);
+        _gl?.MakeCurrent();
+        _view?.SetArena(_stage.Arena);
+        _camera.Place = view;
+        _photo.Visible = view is not null;
+        _photo.Text = view?.Photo is null ? "Take its photo" : "New photo";
+    }
+
+    void PickPlace(string name) => PickPlace(name, false);
+
+    /// <param name="wait">Everybody comes here and now, for the command line.</param>
+    public void PickPlace(string name, bool wait)
+    {
+        var spot = _spot;
+        try
+        {
+            var (from, left) = (Here, name != Here ? Keep() : null);
+            bool goes = name != from, known = false;
+            if (name == Studio)
+            {
+                Stand(null);
+                if (goes) known = Swap(from, left);
+                _fightersOn.Set(true);
+                CentreCamera();
+                Say(known ? "Back in the studio, as you left it. The scene in " + from + " waits there" : "Back in the studio");
+                return;
+            }
+            if (goes && TitlePlace.All.FirstOrDefault(p => p.Name == name) is { } to)
+            {
+                var waits = _kept.TryGetValue(name, out var k) ? k.Now : _asleep.TryGetValue(name, out var z) ? z.Shell.Now : null;
+                _spot = waits?.Spot ?? PlaceView.Dry(_data, to, new(0.68f, 0.8f));
+                // A scene that stands on a deck or a roof needs the buildings there before it is put back (a second, when they were let go meanwhile).
+                if (waits is not null) Floors.Of(_data, to).GetAwaiter().GetResult();
+            }
+            GoTo(name, null, _spot.X, _spot.Y, false);
+            if (goes) known = Swap(from, left);
+            else if (_show.LastEnd <= 0) _fightersOn.Set(false);     // a location is for the wanderer and the others, until a fighter has something to do
+            if (_camera.Place is { } p) { if (wait) Settle(p.Place, true).GetAwaiter().GetResult(); else _ = Settle(p.Place); }
+            Say(_camera.Place!.Photo is null ? name + ": press Take its photo to see it (about a minute, once)"
+                : known ? name + ", as you left it. Start this location over (Scene page): only who belongs here" : name + ". Center camera: up close. Wheel: closer or further. Right-drag: move the people");
+        }
+        catch (Exception e) when (GameData.BadFile(e)) { _spot = spot; _place.SetItems(_place.Items, _camera.Place?.Place.Name ?? Studio); Say("Not there: " + e.Message); }
+    }
+
+    PointF _spot = new(0.68f, 0.8f);
+
+    /// <summary>Once the buildings of a location are read: nobody stays behind a wall, and its creatures come.</summary>
+    async Task Settle(TitlePlace place, bool wait = false)
+    {
+        var floors = wait ? Floors.Of(_data, place).GetAwaiter().GetResult() : await Floors.Of(_data, place);
+        if (IsDisposed || _camera.Place is not { } view || view.Place != place) return;
+        if (floors is not null && _settled != place.Name && _cast.Count + _props.Count == 0 && _show.Length <= 0 && !Free(floors, view, Vector3.Zero) && Spots(floors).OrderBy(s => Vector2.Distance(new(s.On.X, s.On.Y), new(_spot.X, _spot.Y))).Select(s => (PointF?)s.On).FirstOrDefault() is { } better)
+            try { Stand(view.At(_data, better.X, better.Y)); _spot = better; } catch (Exception e) when (GameData.BadFile(e)) { }
+        await BringWanderer(wait);
+        await BringMobs(place, wait);
+    }
+    public void Settle() { if (_camera.Place is { } p) Settle(p.Place, true).GetAwaiter().GetResult(); }
+
+    void MoveSpot(int dx, int dy)
+    {
+        if (_camera.Place is not { } was) return;
+        var to = new PointF(Math.Clamp(_spot.X + dx / was.Zoom / Math.Max(1, _port.Width), 0.02f, 0.98f), Math.Clamp(_spot.Y + dy / was.Zoom / Math.Max(1, _port.Height), 0.02f, 0.98f));
+        try { Stand(was.At(_data, to.X, to.Y)); _spot = to; if (_camera.Place is { Wet: true }) Say("That spot is under water in the game"); }
+        catch (Exception e) when (GameData.BadFile(e)) { Say(e.Message); }
+    }
+
+    async void TakePhoto()
+    {
+        if (_photographing || _camera.Place is not { } view) return;
+        _photographing = true;
+        view.Plate = PlaceView.Sign(view.Place.Name, "Meitou is taking its picture. That takes about a minute.");
+        Say($"Meitou is photographing {view.Place.Name}. That takes about a minute; you can go on meanwhile");
+        try
+        {
+            string file = await Task.Run(() => PlacePhoto.Take(view.Place));
+            if (IsDisposed) return;
+            if (_camera.Place?.Place == view.Place) GoTo(view.Place.Name, file, _spot.X, _spot.Y, false);
+            Say(view.Place.Name + " is ready");
+        }
+        catch (Exception e) when (GameData.BadFile(e) || e is System.ComponentModel.Win32Exception) { if (!IsDisposed) { view.Plate = PlaceView.Sign(view.Place.Name, "No picture: " + e.Message); if (_camera.Place is { Photo: null } on && on.Place == view.Place) on.Plate = view.Plate; Say("No photo: " + e.Message); } }
+        finally { _photographing = false; }
     }
 
     public static Arena MakeArena(int k, GameData data) => k switch
@@ -617,9 +958,19 @@ public sealed partial class MainForm : Form
 
     void ShowClips()
     {
-        IReadOnlyList<ClipRef> list = _source.Selected switch { 1 => _data.Attacks, 2 => _labClips, _ => _clipsOf[_who] };
+        IReadOnlyList<ClipRef> list = _source.Selected switch { 1 => _data.Attacks, 2 => _all[_who].Fighter is { } f ? ClipLibrary.Once(_labClips, ClipLibrary.BodyOf(f)) : _labClips, _ => _clipsOf[_who] };
         var now = _stage.ClipRef;
         _clips.SetItems(list, now is null ? null : list.FirstOrDefault(c => c.Name == now.Name && c.File == now.File));
+    }
+
+    bool _refreshing;
+    /// <summary>When the window opens or comes to the front: the clips of the mods as they are installed now.</summary>
+    async void RefreshClips()
+    {
+        if (_refreshing) return;
+        _refreshing = true;
+        try { if (await Task.Run(ClipLibrary.Refresh) is > 0 and var n && !IsDisposed) { ListLab(); Say($"{n} of your animations changed and are read again"); } }
+        finally { _refreshing = false; }
     }
 
     async void ListLab()
@@ -702,10 +1053,13 @@ public sealed partial class MainForm : Form
 
     Vector3 HitDirection() => Vector3.Normalize(_camera.Forward with { Y = Math.Clamp(_camera.Forward.Y, -0.35f, 0.35f) });
 
+    Control _scenePage = null!;
+
     /// <summary>Hits what is under a point of the stage; false for a miss.</summary>
     public bool HitAt(Point p, Size size)
     {
         var ray = _camera.Ray((p.X + 0.5f) / size.Width, (p.Y + 0.5f) / size.Height, (float)size.Width / size.Height);
+        if (SendTo(ray)) return true;
         (Stage Who, string Bone, Vector3 Point)? best = null;
         foreach (var s in Stages)
             if (s.Pick(_camera.Eye, ray) is { } h && (best is null || Vector3.Distance(h.Point, _camera.Eye) < Vector3.Distance(best.Value.Point, _camera.Eye))) best = (s, h.Bone, h.Point);
@@ -728,6 +1082,10 @@ public sealed partial class MainForm : Form
             if (Math.Abs(e.X - p.At.X) + Math.Abs(e.Y - p.At.Y) < 5) return;
             _press = (p.At, true);
         }
+        if (e.Button == MouseButtons.Left && _box is not null) { DrawBox(e.Location); _mouse = e.Location; return; }
+        if (e.Button == MouseButtons.Left && _toggled && _held is null) return;
+        if (e.Button == MouseButtons.Left && _held is not null) { if (_copyOnDrag) LeaveCopy(); Carry(e.Location); _mouse = e.Location; return; }
+        if (e.Button == MouseButtons.Right && (_turning is not null || _turnsWanderer is not null)) { TurnTo(e.Location); _mouse = e.Location; return; }
         _mouse = e.Location;
         if (e.Button == MouseButtons.Left)
         {
@@ -737,6 +1095,7 @@ public sealed partial class MainForm : Form
         }
         else if (e.Button is MouseButtons.Right or MouseButtons.Middle)
         {
+            if (_camera.Place is not null) { MarkDrag("moving the whole scene"); MoveSpot(dx, dy); return; }
             var right = Vector3.Normalize(Vector3.Cross(_camera.Forward, Vector3.UnitY));
             _camera.Target += (-right * dx + Vector3.Cross(right, _camera.Forward) * dy) * _camera.Distance * 0.0009f;
             _follow = false;
@@ -759,7 +1118,18 @@ public sealed partial class MainForm : Form
             case Keys.K: _stage.KnockOut(HitDirection(), _damage); return true;
             case Keys.G: _stage.GetUp(); return true;
             case Keys.R: _stage.Reset(); return true;
+            case Keys.Home: SteerHome(); return true;
+            case Keys.Up or Keys.Down or Keys.Left or Keys.Right or Keys.W or Keys.A or Keys.S or Keys.D
+                or Keys.Shift | Keys.Up or Keys.Shift | Keys.Down or Keys.Shift | Keys.Left or Keys.Shift | Keys.Right or Keys.Shift | Keys.W or Keys.Shift | Keys.A or Keys.Shift | Keys.S or Keys.Shift | Keys.D: return true;   // they walk the fighter (Steer)
             case Keys.F: CentreCamera(); return true;
+            case Keys.Delete when _scenePage.Visible || _quiet: RemoveChosen(); return true;
+            case Keys.Control | Keys.C when _scenePage.Visible || _quiet: CopyChosen(); return true;
+            case Keys.Control | Keys.D when _scenePage.Visible || _quiet: Duplicate(); return true;
+            case Keys.Control | Keys.V when _copied is not null: Paste(_port.ClientRectangle.Contains(MouseSpot) ? MouseSpot : null); return true;
+            case Keys.Control | Keys.Z when _scenePage.Visible || _quiet: Undo(); return true;
+            case Keys.Control | Keys.Y or Keys.Control | Keys.Shift | Keys.Z when _scenePage.Visible || _quiet: Redo(); return true;
+            case Keys.Control | Keys.A when _scenePage.Visible || _camera.Place is not null: SelectAll(); return true;
+            case Keys.Escape when _sel.Count > 0: Choose(null); SayChosen(); return true;
             default: return base.ProcessCmdKey(ref msg, key);
         }
     }
@@ -821,6 +1191,9 @@ public sealed partial class MainForm : Form
         if (_autoHit && (_sinceHit += dt) >= 3) { _sinceHit = 0; HitAgain(); }
         var stages = Stages;
         if (_showing) _show.Before(stages, dt, _loop);
+        MoveCast(dt);
+        Steer(dt);
+        Lap(dt);
         foreach (var s in stages)
             try { s.Update(dt); }
             catch (Exception e) when (e is InvalidOperationException or IndexOutOfRangeException or ArgumentException) { s.Reset(); Say("The ragdoll stopped and was reset: " + e.Message); }
@@ -860,7 +1233,10 @@ public sealed partial class MainForm : Form
         var size = _port.ClientSize;
         if (size.Width < 8 || size.Height < 8) return;
         _gl!.MakeCurrent();
-        _view!.Draw(Stages, _camera, size.Width, size.Height, _bodies, _ghost, _aim);
+        _view!.Rings = _quiet && !RingInPictures ? [] : Rings();
+        Vector2 Corner(Point p) => new(2f * p.X / size.Width - 1, 1 - 2f * p.Y / size.Height);
+        _view.Box = _box is { } box && box.From != box.To ? (Corner(box.From), Corner(box.To)) : null;
+        _view!.Draw(Seen, _camera, size.Width, size.Height, _bodies, _ghost, _aim);
     }
 
     // ---- Pictures for checks ------------------------------------------------------------------------------------------------------------
@@ -871,6 +1247,21 @@ public sealed partial class MainForm : Form
     public float Damage { set => _damage = value; }
     public int ArenaIndex { set { _arena.SetItems(ArenaNames, ArenaNames[value]); SetArena(value); } }
     public Size StageSize => _port.ClientSize;
+    public void Closer() => CentreCamera();
+    public bool RingInPictures;
+    /// <summary>Drags from one point of the stage to another, for a check; the name of what was held.</summary>
+    public string DragOn(PointF from, PointF to)
+    {
+        Point P(PointF f) => new((int)(f.X * _port.Width), (int)(f.Y * _port.Height));
+        _mouse = P(from);
+        if (!Take(P(from))) return "nothing there";
+        string who = _held!.Value.What?.Name ?? (WandererHere ? "the wanderer" : "the fighters");
+        for (int k = 1; k <= 10; k++) { var at = P(new(from.X + (to.X - from.X) * k / 10, from.Y + (to.Y - from.Y) * k / 10)); Carry(at); _mouse = at; }
+        _held = null;
+        CastChanged();
+        return who;
+    }
+    public string WhereAll() => string.Join("; ", _cast.Select(x => new Member(x, null)).Concat(_props.Select(x => new Member(null, x))).Select(m => $"{m.Name} {(BoxOf(PointsOf(m)) is { } b ? $"{(b.X + b.Width / 2) / _port.Width:0.000},{(b.Y + b.Height / 2) / _port.Height:0.000}" : "-")}"));
     public Bitmap StagePicture() => _view!.Capture();
 
     /// <summary>The whole window with the stage's picture in it (a window off the screen cannot be photographed).</summary>

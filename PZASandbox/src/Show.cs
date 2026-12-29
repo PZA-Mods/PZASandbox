@@ -14,16 +14,22 @@ public sealed class Block(ClipRef clip, float start, float length)
     public float Start = start;
     public float Length = length;
     public float End => Start + Length;
+    /// <summary>How fast the clip runs; the game plays its swings faster than they were made.</summary>
+    public float Rate = 1;
+    /// <summary>The clip's own second at its end.</summary>
+    public float Last => Length * Rate;
     /// <summary>Where the fighter must stand when it starts; null: where the clip before left it.</summary>
     public Vector3? Place;
     /// <summary>The weapon is up to stop a blow.</summary>
     public bool Guards;
+    /// <summary>A blow lands as it starts: blood.</summary>
+    public bool Hurt;
     /// <summary>This swing has touched somebody.</summary>
     public bool Struck;
 }
 
 /// <summary>What the lanes ask of a fighter at one moment.</summary>
-public sealed class Show(GameData data)
+public sealed partial class Show(GameData data)
 {
     public const float Fade = 0.18f, Shortest = 0.3f;
     public readonly List<Block>[] Lanes = [[], []];
@@ -31,6 +37,10 @@ public sealed class Show(GameData data)
     public bool Fighting { get; private set; }
     /// <summary>What just happened, in words.</summary>
     public string? News;
+
+    /// <summary>How bloody a fighter is by then, 0..1: every blow that landed adds to it.</summary>
+    public const float BloodOfAHit = 0.34f;
+    public float BloodAt(int lane, float t) => Math.Min(1, Lanes[lane].Count(b => b.Hurt && b.Start + 0.05f <= t) * BloodOfAHit);
 
     readonly Vector3[] _base = new Vector3[2];
     readonly float[] _health = [Full, Full];
@@ -40,7 +50,13 @@ public sealed class Show(GameData data)
     const float Full = 260;
     Random _dice = new(7);
 
-    public float Length => Lanes.SelectMany(l => l).Select(b => b.End).DefaultIfEmpty(0).Max();
+    /// <summary>When the last clip ends; the walk back to the start comes after it.</summary>
+    public float LastEnd => Lanes.SelectMany(l => l).Select(b => b.End).DefaultIfEmpty(0).Max();
+    public float Length => MathF.Max(LastEnd is > 0 and var end ? end + Back : 0, CastEnd);
+    /// <summary>When the last of the others has done everything: the scene goes on until then.</summary>
+    public float CastEnd;
+    /// <summary>The middle of the scene on the stage.</summary>
+    public Vector3 Middle(int fighters) => (_base[0] + (fighters > 1 ? _base[1] : _base[0])) / 2;
     public Block? At(int lane, float t) => Lanes[lane].FirstOrDefault(b => t >= b.Start && t < b.End);
 
     /// <summary>Puts the two fighters face to face, the first on the left.</summary>
@@ -60,7 +76,7 @@ public sealed class Show(GameData data)
     }
 
     /// <summary>The yaw that makes a fighter look along a direction.</summary>
-    static float Facing(Stage s, Vector3 way)
+    internal static float Facing(Stage s, Vector3 way)
     {
         if (s.Fighter is not { } f) return s.Yaw;
         var at = Vector3.TransformNormal(f.Ahead, CharacterRigs.Placement(f.Setup, Vector3.Zero, 0, 1));
@@ -90,8 +106,20 @@ public sealed class Show(GameData data)
     public void Clear(Stage[] stages)
     {
         foreach (var l in Lanes) l.Clear();
-        (Time, Fighting, _down) = (0, false, 0);
+        (Time, Fighting, _down, Back, Written) = (0, false, 0, 0, false);
         Rewind(stages);
+    }
+
+    /// <summary>What is on the lanes, for another time.</summary>
+    public sealed record Kept(List<Block>[] Lanes, bool Fighting, float Back, bool Written, int Lead) { public bool Any => Lanes.Any(l => l.Count > 0); }
+    static List<Block>[] Same(List<Block>[] lanes) => [.. lanes.Select(l => l.Select(b => new Block(b.Clip, b.Start, b.Length) { Rate = b.Rate, Place = b.Place, Guards = b.Guards, Hurt = b.Hurt }).ToList())];
+    public Kept Keep() => new(Same(Lanes), Fighting, Back, Written, _lead);
+    public void Bring(Kept? those, Stage[] stages)
+    {
+        Clear(stages);
+        if (those is null) return;
+        for (int i = 0; i < Lanes.Length; i++) Lanes[i].AddRange(Same(those.Lanes)[i]);
+        (Fighting, Back, Written, _lead) = (those.Fighting, those.Back, those.Written, those.Lead);
     }
 
     /// <summary>To a moment: every swing after it may land again.</summary>
@@ -102,6 +130,11 @@ public sealed class Show(GameData data)
         foreach (var b in Lanes.SelectMany(l => l)) if (b.End > Time) b.Struck = false;
         (_blade[0], _blade[1]) = (null, null);
     }
+
+    /// <summary>A fighter's own spot is somewhere else now: it walked there, or was thrown there.</summary>
+    public void SetBase(int lane, Vector3 at) { if (lane is 0 or 1) _base[lane] = at; }
+    /// <summary>The keys walk this fighter: the scene does not put it on its spot.</summary>
+    public readonly bool[] Free = new bool[2];
 
     /// <summary>The fighters back on their own spots, for playing one clip by itself.</summary>
     public void Home(Stage[] stages) { for (int i = 0; i < stages.Length; i++) stages[i].Position = _base[i]; }
@@ -138,11 +171,13 @@ public sealed class Show(GameData data)
     void Place(Stage s, int lane)
     {
         if (s.Fighter is not { } f) return;
+        s.Blood = BloodAt(lane, Time);
         if (s.Down) return;   // the ragdoll has it
         var stance = f.Stance(data);
         var turn = CharacterRigs.Placement(f.Setup, Vector3.Zero, s.Yaw, 1);
-        Vector3 Root(LayerDef? d, float t) => d is null ? default : Vector3.TransformNormal(f.Root(d, t), turn) with { Y = 0 };
         LayerDef? Def(Block b) => f.Known(data, b.Clip);
+        // A guard stays up as long as its block, everything else goes round if the block is longer than the clip.
+        float In(Block b, float t) => b.Guards && Def(b) is { } g ? Math.Min(t, g.Clip.Length) : t;
 
         var at = _base[lane];
         Block? last = null, now = null, next = null;
@@ -151,7 +186,7 @@ public sealed class Show(GameData data)
             if (b.Start > Time) { next = b; break; }
             if (b.Place is { } spot) at = spot;
             if (Time < b.End) { now = b; break; }
-            if (Def(b) is { } gone) at += Root(gone, gone.Clip.Length) - Root(gone, 0);
+            if (Def(b) is { } gone) at += Vector3.TransformNormal(f.Travel(gone, In(b, b.Last)), turn) with { Y = 0 };
             last = b;
         }
 
@@ -159,31 +194,46 @@ public sealed class Show(GameData data)
         float time, oldTime = 0, mix = 1;
         if (now is not null)
         {
-            (def, time) = (Def(now), Time - now.Start);
-            if (time < Fade) (old, oldTime, mix) = last is not null && now.Start - last.End < 0.02f ? (Def(last), last.Length, time / Fade) : (stance, Time, time / Fade);
+            (def, time) = (Def(now), In(now, (Time - now.Start) * now.Rate));
+            if (Time - now.Start is var on and < Fade) (old, oldTime, mix) = last is not null && now.Start - last.End < 0.02f ? (Def(last), In(last, last.Last), on / Fade) : (stance, Time, on / Fade);
         }
         else
         {
             float since = Time - (last?.End ?? -1);
             (def, time) = (stance, Time);
+            // The steps come out of the stance and go back into it before the next clip begins.
+            void Step(float gone, float left)
+            {
+                if (gone <= 0 || left <= 0 || gone + left < 2 * Fade + 0.05f || f.Steps(data) is not { } steps) return;
+                if (left < Fade) (old, oldTime, mix) = (steps, Time, 1 - left / Fade);
+                else (def, old, oldTime, mix) = gone < Fade ? (steps, stance, Time, gone / Fade) : (steps, null, 0, 1);
+            }
             if (next?.Place is { } to)
             {
                 // Steps to where the next blow needs it.
                 float from = last?.End ?? 0, span = Math.Max(0.01f, next.Start - from), u = Math.Clamp((Time - from) / span, 0, 1), far = Vector3.Distance(at with { Y = 0 }, to with { Y = 0 });
-                if (far > 3 && f.Steps(data) is { } steps) def = steps;
+                if (far > 3) Step(Time - from, next.Start - Time);
                 at = Vector3.Lerp(at, to, u * u * (3 - 2 * u));
             }
-            if (last is not null && since < Fade) (old, oldTime, mix) = (Def(last), last.Length, since / Fade);
+            else if (next is null && last is not null && Back > 0)
+            {
+                // Everything is over: back to where it began, so that it can start again.
+                float u = Math.Clamp((Time - LastEnd) / (Back - Settled), 0, 1);
+                if (Vector3.Distance(at with { Y = 0 }, _base[lane] with { Y = 0 }) > 2) Step(Time - LastEnd, LastEnd + Back - Settled - Time);
+                at = Vector3.Lerp(at, _base[lane], u * u * (3 - 2 * u));
+            }
+            if (last is not null && since < Fade) (old, oldTime, mix) = (Def(last), In(last, last.Last), since / Fade);
         }
-        // The clips carry the body away from where the fighter stands; two that overlap must agree on where that is.
-        var p = at - Root(def, 0);
-        if (old is not null) p += (1 - mix) * (Root(def, Loop(def, time)) - Root(old, Loop(old, oldTime)));
+        // Two clips that overlap must agree on where the body is. Part of that is in the pose; an attack's own steps are not, as in the game, and move the fighter.
+        Vector3 InPose(LayerDef? d, float t) => d is null ? default : Vector3.TransformNormal(f.RootInPose(d, Loop(d, t)), turn) with { Y = 0 };
+        var p = at - InPose(def, 0) + InPose(def, time) - mix * InPose(def, time) - (1 - mix) * InPose(old, oldTime);
+        if (now is not null) p += Vector3.TransformNormal(f.Walked(def!, time), turn) with { Y = 0 };
         float ground = s.GroundUnder(p with { Y = p.Y + 5 });
-        s.Position = p with { Y = float.IsFinite(ground) ? ground : p.Y };
+        if (!Free[lane]) s.Position = p with { Y = float.IsFinite(ground) ? ground : p.Y };
         s.Drive(def, Loop(def, time), old, Loop(old, oldTime), mix, now is null);
     }
 
-    static float Loop(LayerDef? d, float t) => d is null || d.Clip.Length <= Fighter.HeldPose ? 0 : t <= d.Clip.Length ? t : t % d.Clip.Length;
+    static float Loop(LayerDef? d, float t) => d is null || d.Clip.Length <= Fighter.HeldPose ? 0 : t <= d.Clip.Length * 1.002f ? Math.Min(t, d.Clip.Length * 0.9999f) : t % d.Clip.Length;
 
     /// <summary>After the poses: what the weapons went through on the way.</summary>
     public void After(Stage[] stages, float dt, float damage)
@@ -195,7 +245,7 @@ public sealed class Show(GameData data)
             var was = _blade[i];
             var now = me.Blade();
             _blade[i] = now;
-            if (now is not { } b || was is not { } a || At(i, Time) is not { Struck: false, Guards: false } swing || me.Down || foe.Down || foe.Fighter is not { } f) continue;
+            if (Written || now is not { } b || was is not { } a || At(i, Time) is not { Struck: false, Guards: false } swing || me.Down || foe.Down || foe.Fighter is not { } f) continue;
             var speed = (b.Tip - a.Tip) / dt;
             if (speed.Length() is < 28 or > 1500) continue;
             for (int k = 1; k <= 5 && !swing.Struck; k++)
@@ -262,20 +312,15 @@ public sealed class Show(GameData data)
             if (moves.Count == 0) { News = $"{Name(first)} knows no attack with that weapon"; return; }
             var pick = moves[_dice.Next(moves.Count)];
             var clip = new ClipRef(pick.Name, pick.AnimName);
-            if (f.Known(data, clip) is not { } def || def.Clip.Length is < 0.4f or > 3.5f || f.Reach(def, me.Yaw) is not { } reach) continue;
-            float far = Vector3.Dot(reach.Point, way);
-            if (far is < 11 or > 40 || MathF.Abs(reach.Point.Z) > 5 || reach.Point.Y is < 4 or > 20) continue;
-            var spot = there - reach.Point with { Y = 0 };
-            // Nobody ends up inside the other.
-            var carried = Vector3.TransformNormal(f.Root(def, def.Clip.Length) - f.Root(def, 0), CharacterRigs.Placement(f.Setup, Vector3.Zero, me.Yaw, 1));
-            if (Vector3.Dot(there - spot - carried, way) < 9) continue;
+            if (f.Known(data, clip) is not { } def || def.Clip.Length is < 0.4f or > 3.5f || Spot(me, def, there, way) is not { } at) continue;
+            var spot = at.Spot;
             float start = Time + 0.35f + (float)_dice.NextDouble() * 0.4f + Math.Min(Vector3.Distance(spot, Standing(first, me)) / 30f, 1.2f);
-            Lanes[first].Add(new Block(clip, start, def.Clip.Length) { Place = spot });
+            Lanes[first].Add(new Block(clip, start, at.Length) { Place = spot, Rate = at.Rate });
             var guards = g.Guards(data);
-            if (guards.Count > 0 && _dice.NextDouble() < 0.4 && g.Known(data, guards[_dice.Next(guards.Count)]) is { } guard && (g.Root(guard, guard.Clip.Length) - g.Root(guard, 0)).Length() < 3)
+            if (guards.Count > 0 && _dice.NextDouble() < 0.4 && g.Known(data, guards[_dice.Next(guards.Count)]) is { } guard && g.Travel(guard, guard.Clip.Length).Length() < 3)
             {
                 float hold = Math.Max(0.7f, guard.Clip.Length);
-                Lanes[1 - first].Add(new Block(new ClipRef(guard.Clip.Name, guard.Clip.Name), Math.Max(Time + 0.05f, start + reach.Time - 0.35f), hold) { Guards = true });
+                Lanes[1 - first].Add(new Block(new ClipRef(guard.Clip.Name, guard.Clip.Name), Math.Max(Time + 0.05f, start + at.Time - 0.35f), hold) { Guards = true });
             }
             return;
         }
@@ -290,7 +335,7 @@ public sealed class Show(GameData data)
         foreach (var b in Lanes[lane])
         {
             if (b.Place is { } p) at = p;
-            if (f.Known(data, b.Clip) is { } d) at += Vector3.TransformNormal(f.Root(d, d.Clip.Length) - f.Root(d, 0), turn) with { Y = 0 };
+            if (f.Known(data, b.Clip) is { } d) at += Vector3.TransformNormal(f.Travel(d, b.Last), turn) with { Y = 0 };
         }
         return at;
     }

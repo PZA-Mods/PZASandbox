@@ -10,7 +10,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>PZASandbox</AssemblyName>
     <RootNamespace>PZA.Sandbox</RootNamespace>
-    <Version>0.5.0</Version>
+    <Version>0.9.0</Version>
     <ApplicationIcon>icon.ico</ApplicationIcon>
     <Authors>PZA</Authors>
     <Copyright>PZA, GPLv3 or later</Copyright>
@@ -28,21 +28,32 @@
 
   <ItemGroup>
     <Compile Include="$(RagdollDir)\mod\src\Core\*.cs" Link="Ragdoll\%(Filename)%(Extension)" />
-    <Compile Include="$(MotionDir)\src\LandingRules.cs;$(MotionDir)\src\SlopeStumbleRules.cs" Link="Motion\%(Filename)%(Extension)" />
+    <!-- The mod's game side too: foot placement, the lean into a turn and the rest pose whoever is not in a hit reaction. -->
+    <Compile Include="$(RagdollDir)\mod\src\Meitou\*.cs" Link="RagdollGame\%(Filename)%(Extension)" />
+    <Compile Include="$(MotionDir)\src\*.cs" Link="Motion\%(Filename)%(Extension)" />
   </ItemGroup>
+  <!-- Private true: what Meitou needs is copied along even though LEAF, which is not copied, needs the same files. -->
   <ItemGroup>
-    <Reference Include="Meitou.Core"><HintPath>$(MeitouDir)\Meitou.Core.dll</HintPath></Reference>
-    <Reference Include="Meitou.Data"><HintPath>$(MeitouDir)\Meitou.Data.dll</HintPath></Reference>
-    <Reference Include="Meitou.Simulation"><HintPath>$(MeitouDir)\Meitou.Simulation.dll</HintPath></Reference>
-    <Reference Include="MeitouClient"><HintPath>$(MeitouDir)\MeitouClient.dll</HintPath></Reference>
-    <Reference Include="0Harmony"><HintPath>$(MeitouDir)\0Harmony.dll</HintPath></Reference>
+    <Reference Include="Meitou.Core"><HintPath>$(MeitouDir)\Meitou.Core.dll</HintPath><Private>true</Private></Reference>
+    <Reference Include="Meitou.Data"><HintPath>$(MeitouDir)\Meitou.Data.dll</HintPath><Private>true</Private></Reference>
+    <Reference Include="Meitou.Simulation"><HintPath>$(MeitouDir)\Meitou.Simulation.dll</HintPath><Private>true</Private></Reference>
+    <Reference Include="MeitouClient"><HintPath>$(MeitouDir)\MeitouClient.dll</HintPath><Private>true</Private></Reference>
+    <Reference Include="0Harmony"><HintPath>$(MeitouDir)\0Harmony.dll</HintPath><Private>true</Private></Reference>
     <Reference Include="LEAFMeitou"><HintPath>$(LeafDir)\LEAFMeitou.dll</HintPath><Private>false</Private></Reference>
-    <Reference Include="BepuPhysics"><HintPath>$(MeitouDir)\BepuPhysics.dll</HintPath></Reference>
-    <Reference Include="BepuUtilities"><HintPath>$(MeitouDir)\BepuUtilities.dll</HintPath></Reference>
+    <Reference Include="BepuPhysics"><HintPath>$(MeitouDir)\BepuPhysics.dll</HintPath><Private>true</Private></Reference>
+    <Reference Include="BepuUtilities"><HintPath>$(MeitouDir)\BepuUtilities.dll</HintPath><Private>true</Private></Reference>
   </ItemGroup>
   <Target Name="CheckDirs" BeforeTargets="ResolveAssemblyReferences;CoreCompile">
     <Error Condition="!Exists('$(MeitouDir)\Meitou.Data.dll')" Text="Meitou.Data.dll not found. Copy src\local.props.example to src\local.props and set MeitouDir." />
     <Error Condition="!Exists('$(LeafDir)\LEAFMeitou.dll')" Text="LEAF for Meitou not found: pass -p:LeafDir=..." />
     <Error Condition="!Exists('$(RagdollDir)\mod\src\Core\ActiveRagdollRig.cs')" Text="Active Ragdoll source not found: pass -p:RagdollDir=..." />
   </Target>
+  <!-- Give memory back sooner: the game's records, models and photographs are large. -->
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="6" />
+    <RuntimeHostConfigurationOption Include="System.GC.Concurrent" Value="true" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="places.json" LogicalName="places.json" />
+  </ItemGroup>
 </Project>

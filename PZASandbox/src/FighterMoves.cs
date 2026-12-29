@@ -13,7 +13,7 @@ namespace PZA.Sandbox;
 public sealed partial class Fighter
 {
     readonly ConcurrentDictionary<(string Name, string? File), LayerDef?> _known = new();
-    readonly ConcurrentDictionary<LayerDef, (Vector3 Point, float Time)?> _reach = new(ReferenceEqualityComparer.Instance);
+    readonly ConcurrentDictionary<(LayerDef, float?), (Vector3 Point, float Time)?> _reach = new();
     readonly ConcurrentDictionary<LayerDef, Vector3[]> _roots = new(ReferenceEqualityComparer.Instance);
     List<CombatTechnique>? _moves;
     List<ClipRef>? _guards;
@@ -30,15 +30,18 @@ public sealed partial class Fighter
     /// <summary>The weapon is in the hand; the stage says so.</summary>
     public bool WeaponOut = true;
     LayerDef? _ready, _steps, _guard;
-    bool Ready(LayerDef? d) => d?.Clip.Name is "combatstance" or "combatwalk";
+    bool Ready(LayerDef? d) => d?.Clip.Name is Stand or Walk;
+    // The game's own footwork in a fight: these have the legs, the weapon's guard has the rest (Meitou's AnimationSystem, AnimationArea.Lower).
+    const string Stand = "stepback short", Walk = "stepback";
+    static bool Still(LayerDef? d) => d?.Clip.Name == Stand;
 
     public LayerDef? Stance(GameData data)
     {
         if (_ready is not null) return _ready;
         _guard = GuardFor(data, Weapon) is { } g ? Known(data, Named(g)) : null;
-        return _ready = Known(data, Named("combatstance")) ?? Known(data, Named("idle_stand_relax"));
+        return _ready = Known(data, Named(Stand)) ?? Known(data, Named("idle_stand_relax"));
     }
-    public LayerDef? Steps(GameData data) => _steps ??= Known(data, Named("combatwalk"));
+    public LayerDef? Steps(GameData data) => _steps ??= Known(data, Named(Walk));
 
     /// <summary>The guard the game itself picks for a weapon.</summary>
     static string? GuardFor(GameData data, GameRecord? weapon)
@@ -50,10 +53,35 @@ public sealed partial class Fighter
     static ClipRef Named(string name) => new(name, name);
 
     public List<CombatTechnique> Moves(GameData data) => _moves ??= [.. data.Techniques.Where(t => t is { IsBlock: false, IsDodge: false, IsStumbleDodge: false, IsProne: false, Chance: > 0 } && (t.Kinds & Kind) != 0 && Known(data, Named(t.AnimName)) is not null)];
+    /// <summary>What the game's data says about a clip as a swing or a dodge: the entry for the weapon in the hand, else for any.</summary>
+    public static CombatTechnique? RecordOf(GameData data, LayerDef d, WeaponKinds kind) => data.Techniques.Where(t => t.AnimName.Equals(d.Clip.Name, StringComparison.OrdinalIgnoreCase)).OrderBy(t => (t.Kinds & kind) != 0 ? 0 : 1).FirstOrDefault();
+    /// <summary>How fast the game plays it.</summary>
+    public static float RateOf(CombatTechnique? t) => t is null || !float.IsFinite(t.AnimSpeedMult) ? 1 : Math.Clamp(t.AnimSpeedMult, 0.6f, 2);
     public List<ClipRef> Guards(GameData data) => _guards ??= [.. data.Techniques.Where(t => t is { IsBlock: true, IsDodge: false, IsStumbleDodge: false, Chance: > 0.1f } && !t.AnimName.Contains("dodge", StringComparison.OrdinalIgnoreCase) && (t.Kinds & Kind) != 0).Select(t => Named(t.AnimName)).Distinct().Where(c => Known(data, c) is not null)];
 
+    /// <summary>
+    /// How far an attack, dodge or stumble moves the fighter itself by a moment, in its own space. The game leaves this out of the pose and walks the
+    /// character by it (Meitou's LayerDef.RootMotionBone); zero for a clip that keeps its movement in the pose.
+    /// </summary>
+    public Vector3 Shift(LayerDef? def, float time)
+    {
+        if (def is not { RootMotionBone: >= 0 } || def.Clip.Tracks[def.RootMotionBone] is not { } track || track.Times.Length == 0) return default;
+        int k = 0;
+        while (k < track.Times.Length - 1 && track.Times[k + 1] < time) k++;
+        var at = track.Translation[k];
+        if (k < track.Times.Length - 1 && track.Times[k + 1] > track.Times[k]) at = Vector3.Lerp(at, track.Translation[k + 1], Math.Clamp((time - track.Times[k]) / (track.Times[k + 1] - track.Times[k]), 0, 1));
+        return (at - track.Translation[0]) with { Y = 0 } * (Setup.Shape?.MovementScale ?? 1);
+    }
+
     /// <summary>How far a clip has carried the body along the ground, in the fighter's own space.</summary>
-    public Vector3 Root(LayerDef def, float time)
+    public Vector3 Root(LayerDef def, float time) => RootInPose(def, time) + Shift(def, time);
+
+    /// <summary>The same with a clip that goes round again and again.</summary>
+    public Vector3 Walked(LayerDef def, float time) => def.Clip.Length <= HeldPose ? default : MathF.Floor(time / def.Clip.Length * 0.9999f) * Shift(def, def.Clip.Length) + Shift(def, time * 0.9999f % def.Clip.Length);
+    /// <summary>How far a clip has taken the fighter once it has run for some time.</summary>
+    public Vector3 Travel(LayerDef def, float time) => def.Clip.Length <= HeldPose ? default : RootInPose(def, Math.Min(time, def.Clip.Length)) - RootInPose(def, 0) + Walked(def, time);
+
+    public Vector3 RootInPose(LayerDef def, float time)
     {
         const int Steps = 24;
         var all = _roots.GetOrAdd(def, d =>
@@ -114,23 +142,32 @@ public sealed partial class Fighter
     }
 
     /// <summary>Where a swing's blade is when it goes fastest in front of the fighter, turned to a yaw, and when that is.</summary>
-    public (Vector3 Point, float Time)? Reach(LayerDef def, float yaw)
+    /// <param name="blow">The second when the game itself has the blow arrive, if its record says so.</param>
+    public (Vector3 Point, float Time)? Reach(LayerDef def, float yaw, float? blow = null)
     {
-        var found = _reach.GetOrAdd(def, d =>
+        var found = _reach.GetOrAdd((def, blow), key =>
         {
             const int Steps = 40;
+            var d = key.Item1;
             var s = Rig.Rent();
             (Vector3, float)? best = null;
-            float top = 25;
+            float top = key.Item2 is null ? 25 : 0;
             Vector3? last = null;
-            for (int k = 0; k <= Steps; k++)
+            // What a clip does in its first moments is only the way out of the last one.
+            for (int k = key.Item2 is null ? 4 : Steps + 1; k <= Steps; k++)
             {
                 float t = d.Clip.Length * k / Steps * 0.9999f;
                 s.PoseDerived(Setup.Shape, Layers(d, t, false, 0), overrides: null, pitch: (0f, 0f));
                 if (BladeOf(s.TagTransform, true, i => s.DerivedPosition[i]) is not { } b) break;
                 if (last is { } l && Vector3.Distance(l, b.Tip) / (d.Clip.Length / Steps) is var speed && Vector3.Dot(b.Tip - s.DerivedPosition[0], Ahead) > 5 && speed > top)
-                    (top, best) = (speed, (Vector3.Lerp(b.Low, b.Tip, 0.7f) - Root(d, 0), t));
+                    (top, best) = (speed, (Vector3.Lerp(b.Low, b.Tip, 0.7f) + Shift(d, t) - Root(d, 0), t));
                 last = b.Tip;
+            }
+            if (key.Item2 is { } hits)
+            {
+                float t = Math.Clamp(hits, 0, d.Clip.Length * 0.9999f);
+                s.PoseDerived(Setup.Shape, Layers(d, t, false, 0), overrides: null, pitch: (0f, 0f));
+                if (BladeOf(s.TagTransform, true, i => s.DerivedPosition[i]) is { } b) best = (Vector3.Lerp(b.Low, b.Tip, 0.7f) + Shift(d, t) - Root(d, 0), t);
             }
             Rig.Return(s);
             return best;

@@ -18,6 +18,12 @@ namespace PZA.ActiveRagdoll.Meitou.Core;
 public sealed class RigPoseSnapshot(int boneCount, float weight)
 {
     public readonly float Weight = weight;
+    public bool LegsAnimated;
+    /// <summary>0..1 through the get-up after a fall, 0 otherwise.</summary>
+    public float GetUp;
+    /// <summary>The character's place the pose is measured from when the body falls by itself (null: it goes with its character), and its root bone.</summary>
+    public Vector3? FallsFrom;
+    public int RootBone = -1;
     public readonly bool[] Set = new bool[boneCount];
     public readonly Quaternion[] Rotation = new Quaternion[boneCount];
     public readonly Vector3[] Position = new Vector3[boneCount];
@@ -49,6 +55,7 @@ public sealed class ActiveRagdollDriver
         public static readonly Published Empty = new();
         public HashSet<long> Active = [];
         public HashSet<long> Upright = [];
+        public Dictionary<long, ActiveRagdollMode> Modes = [];
         public Dictionary<long, RigPoseSnapshot> Poses = [];
     }
 
@@ -70,6 +77,9 @@ public sealed class ActiveRagdollDriver
 
     /// <summary>True when the character is held by an upright standing reaction that writes a pose (read-only, any thread). Key = <c>Live.Key &amp; 0x00FFFFFFFFFFFFFF</c>.</summary>
     public bool IsUprightPose(long key) => Volatile.Read(ref _published).Upright.Contains(key);
+
+    /// <summary>0.14.0: what the character's rig is doing (null: no rig). Any thread.</summary>
+    public ActiveRagdollMode? ModeOf(long key) => Volatile.Read(ref _published).Modes.TryGetValue(key, out var m) ? m : null;
 
     public ActiveRagdollWorld World { get; }
 
@@ -153,17 +163,34 @@ public sealed class ActiveRagdollDriver
     /// <summary>Notes that Meitou's own ragdoll holds this character, so the mod left it alone this frame (shown in the debug label).</summary>
     public void NoteHandedToMeitou(long key) => _handed[key] = Interlocked.Read(ref _frame);
 
+    /// <summary>The pose of this frame's picture: published before the game's next tick starts beside the drawing (null: no rig). Never changed once made.</summary>
+    public RigPoseSnapshot? SnapshotOf(long key) => Volatile.Read(ref _published).Poses.GetValueOrDefault(key);
+
     /// <summary>
     /// Copies the character's published pose into <paramref name="destination"/> (sizes must match). False when there is none or its weight is nil.
     /// </summary>
-    public bool TryCopyPose(long key, BonePose destination)
+    public bool TryCopyPose(long key, BonePose destination) => TryCopyPose(key, destination, out _);
+
+    public bool TryCopyPose(long key, BonePose destination, out bool legsAnimated) => TryCopyPose(key, destination, out legsAnimated, out _);
+
+    public bool TryCopyPose(long key, BonePose destination, out bool legsAnimated, out float getUp) => TryCopyPose(key, destination, null, out legsAnimated, out getUp);
+
+    /// <param name="world">Where the character is drawn now: a body that falls by itself stays where it is in the world.</param>
+    public bool TryCopyPose(long key, BonePose destination, Matrix4x4? world, out bool legsAnimated, out float getUp)
     {
+        legsAnimated = false; getUp = 0f;
         if (!Volatile.Read(ref _published).Poses.TryGetValue(key, out var snap)) return false;
         if (snap.Set.Length != destination.Set.Length || snap.Weight <= 0.005f) return false;
         destination.Weight = snap.Weight;
+        legsAnimated = snap.LegsAnimated; getUp = snap.GetUp;
         Array.Copy(snap.Set, destination.Set, snap.Set.Length);
         Array.Copy(snap.Rotation, destination.Rotation, snap.Rotation.Length);
         Array.Copy(snap.Position, destination.Position, snap.Position.Length);
+        if (world is { } at && snap.FallsFrom is { } from && snap.RootBone >= 0 && snap.RootBone < snap.Set.Length && snap.Set[snap.RootBone] && Matrix4x4.Invert(at, out var back))
+        {
+            var shift = Vector3.TransformNormal(from - at.Translation, back);
+            if (shift.LengthSquared() < 30f * 30f) destination.Position[snap.RootBone] += shift;   // not finite, or somewhere else altogether: as it was
+        }
         return true;
     }
 
@@ -183,19 +210,50 @@ public sealed class ActiveRagdollDriver
         try
         {
             Interlocked.Increment(ref _frame);
+            World.BeginFrame();
+            long whole = Stopwatch.GetTimestamp(); double gc = GC.GetTotalPauseDuration().TotalMilliseconds; int rigs = World.ActiveCount;
+            long losses = ActiveRagdollRig.TotalBalanceLosses;
             beforeStep?.Invoke(World);
+            double before = Stopwatch.GetElapsedTime(whole).TotalMilliseconds, groundBefore = World.TileMs;
             ApplyMasterPoses();
             long t0 = Stopwatch.GetTimestamp();
             World.Step(dt);
             double ms = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
             _steps++; _stepMsTotal += ms; if (ms > _stepMsMax) _stepMsMax = ms;
             Publish();
+            NoteSlowFrame(Stopwatch.GetElapsedTime(whole).TotalMilliseconds, before, groundBefore, ms, GC.GetTotalPauseDuration().TotalMilliseconds - gc, rigs, losses);
             return true;
         }
         finally
         {
             Monitor.Exit(_gate);
         }
+    }
+
+    /// <summary>A frame of ours above this many ms is written down with what it was spent on.</summary>
+    const double SlowFrameMs = 8.0;
+    const int MaxSlowNotes = 40;
+    double _tileMsMax, _frameMsMax;
+    long _tilesOverTime;
+    public long SlowFrames { get; private set; }
+
+    void NoteSlowFrame(double all, double before, double groundBefore, double step, double gc, int rigs, long losses)
+    {
+        if (all > _frameMsMax) _frameMsMax = all;
+        if (World.TileMs > _tileMsMax) _tileMsMax = World.TileMs;
+        if (World.TileMs >= World.TileMsPerFrame) _tilesOverTime++;
+        if (all < SlowFrameMs) return;
+        if (++SlowFrames > MaxSlowNotes) return;
+        ActiveRagdollRig.Log?.Invoke($"ActiveRagdoll: slow frame {all:0.0} ms: hits and new bodies {before - groundBefore:0.0}, ground {World.TileMs:0.0} ({World.TilesLoaded} pieces), "
+            + $"physics {step - (World.TileMs - groundBefore):0.0}, of it all the game's own memory clean-up {gc:0.0}; bodies {rigs} to {World.ActiveCount}, falls so far {losses}, begun now {ActiveRagdollRig.TotalBalanceLosses - losses}");
+    }
+
+    /// <summary>For the 5 s line; the maxima start anew.</summary>
+    public string TakeFrameWords()
+    {
+        string s = $"frame ms max={_frameMsMax:0.0} ground ms max={_tileMsMax:0.0} (cut off {_tilesOverTime}) slow frames={SlowFrames}";
+        _frameMsMax = _tileMsMax = 0.0;
+        return s;
     }
 
     /// <summary>Removes every rig and its slots (a new world, the mod switched off). Waits for the gate: the host thread only.</summary>
@@ -251,6 +309,7 @@ public sealed class ActiveRagdollDriver
     {
         var active = new HashSet<long>();
         var upright = new HashSet<long>();
+        var modes = new Dictionary<long, ActiveRagdollMode>();
         var poses = new Dictionary<long, RigPoseSnapshot>();
         bool debug = DebugEnabled;
         var debugRigs = debug ? new List<RigDebugSnapshot>() : null;
@@ -260,6 +319,7 @@ public sealed class ActiveRagdollDriver
         {
             long key = rig.CharacterKey;
             active.Add(key);
+            if (rig.Mode != ActiveRagdollMode.StandingHitReaction || rig.IsUprightActive) modes[key] = rig.Mode;
             if (rig.IsUprightActive) upright.Add(key);
             if (!_slots.TryGetValue(key, out var slot)) continue;   // never posed yet: nothing to publish
 
@@ -272,6 +332,9 @@ public sealed class ActiveRagdollDriver
             rig.WriteToBonePose(bp);
 
             var snap = new RigPoseSnapshot(boneCount, bp.Weight);
+            snap.LegsAnimated = rig.LegsAnimated;
+            snap.GetUp = rig.GetUpForGround;
+            snap.FallsFrom = rig.FallsFrom; snap.RootBone = rig.RootBoneHandle;
             Array.Copy(bp.Set, snap.Set, boneCount);
             Array.Copy(bp.Rotation, snap.Rotation, boneCount);
             Array.Copy(bp.Position, snap.Position, boneCount);
@@ -297,7 +360,7 @@ public sealed class ActiveRagdollDriver
         foreach (var k in _scratch.Keys) if (!active.Contains(k)) _keyScratch.Add(k);
         foreach (var k in _keyScratch) _scratch.Remove(k);
 
-        Volatile.Write(ref _published, new Published { Active = active, Upright = upright, Poses = poses });
+        Volatile.Write(ref _published, new Published { Active = active, Upright = upright, Modes = modes, Poses = poses });
         Volatile.Write(ref _debug, debugRigs?.ToArray());
     }
 }

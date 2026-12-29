@@ -29,6 +29,10 @@ internal struct ActiveBodyTag
     public bool TouchedStatic;
     /// <summary>Whether this body touched another rig's body in the last step.</summary>
     public bool TouchedOtherRig;
+    /// <summary>0.15.0: passes through the ground and walls: a fall another mod moves (<see cref="ActiveRagdollRig.Airborne"/>), which keeps the character clear of them itself.</summary>
+    public bool NoStatic;
+    /// <summary>0.16.0: the limbs of a rolling body slide over the ground instead of propping it up.</summary>
+    public bool Slick;
 }
 
 internal struct ActiveContactCallbacks : INarrowPhaseCallbacks
@@ -42,8 +46,8 @@ internal struct ActiveContactCallbacks : INarrowPhaseCallbacks
     {
         if (a.Mobility != CollidableMobility.Dynamic && b.Mobility != CollidableMobility.Dynamic)
             return false;
-        if (a.Mobility == CollidableMobility.Static || b.Mobility == CollidableMobility.Static)
-            return true;
+        if (a.Mobility == CollidableMobility.Static) return b.Mobility != CollidableMobility.Dynamic || !Tags[b.BodyHandle].NoStatic;
+        if (b.Mobility == CollidableMobility.Static) return a.Mobility != CollidableMobility.Dynamic || !Tags[a.BodyHandle].NoStatic;
 
         ref var ta = ref Tags[a.BodyHandle];
         ref var tb = ref Tags[b.BodyHandle];
@@ -62,7 +66,7 @@ internal struct ActiveContactCallbacks : INarrowPhaseCallbacks
         out PairMaterialProperties pairMaterial) where TManifold : unmanaged, IContactManifold<TManifold>
     {
         pairMaterial = new PairMaterialProperties(
-            frictionCoefficient: 2.2f,
+            frictionCoefficient: IsSlick(pair.A) || IsSlick(pair.B) ? 0.35f : 2.2f,
             maximumRecoveryVelocity: 12f,
             springSettings: new SpringSettings(30f, 1f));
 
@@ -80,6 +84,9 @@ internal struct ActiveContactCallbacks : INarrowPhaseCallbacks
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool ConfigureContactManifold(int workerIndex, CollidablePair pair, int childIndexA, int childIndexB,
         ref ConvexContactManifold manifold) => true;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    bool IsSlick(CollidableReference c) => c.Mobility == CollidableMobility.Dynamic && Tags[c.BodyHandle].Slick;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     void NoteTouch(CollidableReference self, CollidableReference other)
@@ -137,8 +144,37 @@ public sealed class ActiveRagdollWorld : IDisposable
     public const int MaxSubstepsPerFrame = 4;
 
     readonly BufferPool _pool;
+    /// <summary>The pull on every body, world units/s2 (below 0).</summary>
+    public float GravityY { get; }
     readonly CollidableProperty<ActiveBodyTag> _tags;
     readonly Dictionary<long, ActiveRagdollRig> _rigs = [];
+
+    // 0.12.0: what a character has been through lately. A rig only lives as long as its reaction, a fight much longer.
+    readonly Dictionary<long, (float Wear, float Head, float KneelCooldown, float KnockCooldown, double At)> _memory = [];
+    const int MaxMemories = 256;
+    const double MemorySeconds = 60.0;
+    /// <summary>Game seconds this world has run, rigs or none.</summary>
+    public double Elapsed { get; private set; }
+
+    internal void Remember(long key, float wear, float head, float kneelCooldown, float knockCooldown)
+    {
+        if (wear <= 0.01f && head <= 0.01f && kneelCooldown <= 0f && knockCooldown <= 0f) { _memory.Remove(key); return; }
+        if (_memory.Count >= MaxMemories && !_memory.ContainsKey(key))
+        {
+            foreach (var (k, m) in _memory) if (Elapsed - m.At > MemorySeconds) _memory.Remove(k);
+            if (_memory.Count >= MaxMemories) _memory.Clear();
+        }
+        _memory[key] = (wear, head, kneelCooldown, knockCooldown, Elapsed);
+    }
+
+    /// <summary>Hands a character's memory over to its new rig, with the seconds since it was put away.</summary>
+    internal bool Recall(long key, out float wear, out float head, out float kneelCooldown, out float knockCooldown, out float ago)
+    {
+        bool found = _memory.Remove(key, out var m);
+        (wear, head, kneelCooldown, knockCooldown) = (m.Wear, m.Head, m.KneelCooldown, m.KnockCooldown);
+        ago = found ? (float)Math.Min(Elapsed - m.At, 1e6) : 0f;
+        return found && ago <= MemorySeconds;
+    }
     readonly List<long> _evictScratch = [];
 
     StaticHandle? _fallbackGround;
@@ -217,11 +253,12 @@ public sealed class ActiveRagdollWorld : IDisposable
     {
         SolverSubsteps = Math.Clamp(solverSubsteps, 1, 8);
         _pool = new BufferPool();
+        GravityY = HumanoidRigSpec.Gravity * gravityScale;
         _tags = new CollidableProperty<ActiveBodyTag>(_pool);
         var contacts = new ActiveContactCallbacks { Tags = _tags };
         var integrator = new ActivePoseIntegratorCallbacks
         {
-            Gravity = new Vector3(0f, HumanoidRigSpec.Gravity * gravityScale, 0f),
+            Gravity = new Vector3(0f, GravityY, 0f),
             LinearDamping = 0.03f,
             AngularDamping = 0.06f,
         };
@@ -263,6 +300,9 @@ public sealed class ActiveRagdollWorld : IDisposable
         return true;
     }
 
+    /// <summary>The ground under a point, or <paramref name="otherwise"/>.</summary>
+    public float GroundOr(Vector3 p, float otherwise) => TryGroundHeight(p.X, p.Z, p.Y + 3f, 40f, out float g) ? g : otherwise;
+
     public bool TryGroundHeight(float x, float z, float fromY, float range, out float groundY)
         => TryGroundSurface(x, z, fromY, range, out groundY, out _);
 
@@ -284,6 +324,30 @@ public sealed class ActiveRagdollWorld : IDisposable
         return true;
     }
 
+    /// <summary>0.19.1: the time all ground loading of one frame may take together, ms; at least one piece always comes. Tests: no limit.</summary>
+    public double TileMsPerFrame { get; set; } = double.PositiveInfinity;
+    /// <summary>What ground loading took this frame, and how many pieces came.</summary>
+    public double TileMs { get; private set; }
+    public int TilesLoaded { get; private set; }
+
+    /// <summary>A new frame: the ground loading has its time again.</summary>
+    public void BeginFrame() { TileMs = 0.0; TilesLoaded = 0; }
+
+    int LoadGround(Vector3 pos, float radius, IRagdollEnvironment env, long tick, int most, double limitMs)
+    {
+        int loaded = 0;
+        while (loaded < most && TileMs < limitMs)
+        {
+            int one = 1;
+            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            Tiles.Cover(pos, radius, env, tick, ref one);
+            TileMs += System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            if (one > 0) break;   // nothing was missing
+            loaded++; TilesLoaded++;
+        }
+        return loaded;
+    }
+
     /// <summary>Streams static ground/stair/building tiles around <paramref name="pos"/> even when no ragdoll rig is active (for FootIkDriver).</summary>
     public void CoverPoint(Vector3 pos, float radius = 16f)
     {
@@ -300,8 +364,7 @@ public sealed class ActiveRagdollWorld : IDisposable
                 _fallbackGround = null;
             }
             _tileTick++;
-            int budget = 4;
-            Tiles.Cover(pos, radius, env, _tileTick, ref budget);
+            LoadGround(pos, radius, env, _tileTick, 4, TileMsPerFrame);
             if (_tileTick % 120 == 0) Tiles.Sweep(_tileTick);
         }
         finally { ExitMutation(); }
@@ -341,8 +404,7 @@ public sealed class ActiveRagdollWorld : IDisposable
         if (!EnterMutation()) return false;
         try
         {
-            int budget = 8;
-            Tiles.Cover(position, 24f, env, _tileTick + 1, ref budget);
+            LoadGround(position, 24f, env, _tileTick + 1, 8, TileMsPerFrame);
             return Tiles.Covered(position, 24f);
         }
         finally { ExitMutation(); }
@@ -431,6 +493,7 @@ public sealed class ActiveRagdollWorld : IDisposable
 
     void StepCore(float dt, IRagdollEnvironment? environment)
     {
+        if (!_disposed && dt > 0f && float.IsFinite(dt)) Elapsed += dt;
         if (_disposed || _rigs.Count == 0) return;
 
         dt = Math.Clamp(dt, 0f, FixedSubstepDt * MaxSubstepsPerFrame);
@@ -448,11 +511,12 @@ public sealed class ActiveRagdollWorld : IDisposable
                 _fallbackGround = null;
             }
 
-            int budget = 8;
+            // The bodies that move now have a little more than the hits that wait for their ground.
+            int most = 8;
             foreach (var rig in _rigs.Values)
             {
-                if (budget <= 0) break;
-                Tiles.Cover(rig.RootWorldPosition, 24f, env, _tileTick, ref budget);
+                if (most <= 0) break;
+                most -= LoadGround(rig.RootWorldPosition, 24f, env, _tileTick, most, TileMsPerFrame * 1.6);
             }
             if (_tileTick % 60 == 0) Tiles.Sweep(_tileTick);
         }
@@ -495,6 +559,7 @@ public sealed class ActiveRagdollWorld : IDisposable
         foreach (var rig in _rigs.Values)
             rig.Dispose();
         _rigs.Clear();
+        _memory.Clear();
 
         if (_fallbackGround.HasValue)
         {
